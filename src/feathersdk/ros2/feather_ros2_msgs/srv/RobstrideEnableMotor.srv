@@ -1,0 +1,4 @@
+bool block
+---
+bool success
+string message

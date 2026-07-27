@@ -1,0 +1,6 @@
+# Use NaN for pitch_speed or yaw_speed to leave that axis unchanged
+float64 pitch_speed
+float64 yaw_speed
+---
+bool success
+string message

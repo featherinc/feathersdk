@@ -1,0 +1,8 @@
+float64 torque
+float64 angle
+float64 velocity
+float64 kp
+float64 kd
+---
+bool success
+string message

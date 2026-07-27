@@ -1,0 +1,7 @@
+# Use NaN for pitch or yaw to leave that axis unchanged
+float64 pitch
+float64 yaw
+bool block
+---
+bool success
+string message

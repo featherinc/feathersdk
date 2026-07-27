@@ -1,0 +1,5 @@
+float64 current
+bool block
+---
+bool success
+string message

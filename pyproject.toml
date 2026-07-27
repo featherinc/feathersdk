@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=64.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feathersdk"
+version = "0.1.7"
+description = "Feather Robotics Python SDK Library"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "Feather Robotics Inc." }]
+dependencies = [
+  "canopen",
+  "pyserial",
+  "typing_extensions",
+  "filelock",
+  "numpy>=1.10",
+  "psutil",
+  "smbus2",
+  "scipy",
+  "pyarrow",
+  "pin",
+  "pydantic>=2",
+]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3 :: Only",
+  "License :: OSI Approved :: Apache Software License",
+]
+
+[tool.setuptools]
+zip-safe = false
+license-files = ["LICEN[CS]E*"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["feathersdk*"]
+
+[tool.setuptools.package-data]
+feathersdk = ["**/*.c", "**/*.cpp", "**/*.h", "**/*.eds", "installation/user_configs/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Linux multiprocessing uses fork for FeatherSubProcess (and similar) while pytest + our stack runs other threads
+# (logging, DataMonitor flushers, FeatherThread daemons). CPython 3.12+ warns on each fork that this can deadlock the
+# child. We know this and don't care.
+filterwarnings = [
+    'ignore:This process \(pid=\d+\) is multi-threaded, use of fork\(\) may lead to deadlocks in the child\.:DeprecationWarning:multiprocessing.popen_fork',
+]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src", "tests"]
+ignore_missing_imports = true  # Ignore untyped 3rd-party packages
+strict = true                  # Enable all strict type checks
+show_error_codes = true

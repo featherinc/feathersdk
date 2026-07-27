@@ -1,0 +1,6 @@
+# joint_names must match the motor names used in the robot config (e.g. "right_shoulder_pitch")
+string[] joint_names
+float64[] positions
+---
+bool success
+string message

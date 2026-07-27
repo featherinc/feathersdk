@@ -1,0 +1,7 @@
+dist/
+build/
+**/.single_message_mode_test.txt
+**/test_instance_lock.txt
+
+scalene-profile.html
+scalene-profile.json

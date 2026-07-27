@@ -1,0 +1,7 @@
+bool allow_load
+---
+bool success
+string message
+---
+string status_message
+float64 progress
