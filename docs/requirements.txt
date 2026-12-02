@@ -1,0 +1,6 @@
+sphinx>=7.2,<9
+furo>=2024.8.6
+myst-parser>=3.0,<5
+sphinx-copybutton>=0.5
+linkify-it-py>=2.0
+pygame

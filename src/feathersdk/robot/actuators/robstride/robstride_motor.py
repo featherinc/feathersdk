@@ -1,53 +1,83 @@
+import time
 from contextlib import suppress
-from feathersdk.utils import currtime, make_exception_pickleable, FeatherTime, NumericRange, tau, exponential_timeout
-from feathersdk.utils.feathertypes import *
-from feathersdk.robot.actuators import Motor, MotorConfig, UnsafeCommandError, ComplianceModeConfig
-from feathersdk.configs import PyDField, pyd_model_validator, testdef
+from feathersdk.utils import currtime, assert_in_range, value_in_range, tau, exponential_timeout, KB, deg2rad, timediff
+from feathersdk.utils.feathertypes import (
+    TYPE_CHECKING, Literal, Tuple, Optional, Any, ensure, Self, TNum, NumericType, List,
+)
+from feathersdk.robot.actuators.motor import Motor, MotorConfig
+from feathersdk.configs import PyDField, TEST_DEFAULT, pyd_model_validator
 from .admin import RobstrideAdminControl
-from .params import *
 from .calibrate import RobstrideCalibrationState, RobstrideCalibrationConfig, calibrate_robstride_motor
-from feathersdk.logging import warning, info, debug
+from feathersdk.logging import info, debug
+from feathersdk.quill_defs.python_qdefs.teensy_commands_qdef import TeensyCommandOpcode
+from feathersdk.quill_defs.python_qdefs.robstride_qdef import (
+    RobParam, ROB_PARAMS, DataType, RobVersion, RobReadParamPayload, RobMotorInitPayload, RobGetDeviceIdPayload,
+    RobGetFirmwareVersionPayload, RobEnablePayload, RobMotorMode, RobDisablePayload, RobSetSkipWriteParamChecksPayload,
+    RobSetActiveReportingPayload, RobZeroPositionPayload, RobRunMode, RobWriteParamPayload, RobOperationControlPayload,
+    _RobParameters, RobMotorError,
+)
 
 
 if TYPE_CHECKING:
-    from feathersdk.robot.actuator_systems.actuator_system import ActuatorSystem
+    from feathersdk.robot.actuator_systems.actuator_system import ActuatorSystem, ActuatorSystemConfig
+
+
+_MSG_SPAM_DELAY_MS = 0.002
+"""Delay between initial read/write messages to the motor to avoid spamming the motor."""
 
 
 CHECKED_PARAM_TOLERANCE = 0.01
 """Tolerance for checked parameter values. Some Robstride params are truncated to 16 bits, so they're not perfect"""
 
-# Arrays of bytes. Noticably faster in tests to use this globally instead of building it on the fly
-_ZB6 = bytes([0] * 6)
-_ZB2 = bytes([0] * 2)
+ROB_FEEDBACK_PARAMS_PCODES = set(param.pcode for param in ROB_PARAMS if param.is_feedback_param)
+"""The feedback robstride parameter codes, which all share the same timestamp."""
+
+ROB_READABLE_PARAMS_LIST = [param for param in ROB_PARAMS if param.readable]
+"""List of readable robstride parameter codes."""
+
+ROB_WRITABLE_PARAMS_LIST = [param for param in ROB_PARAMS if param.writable]
+"""List of writable robstride parameter codes."""
 
 
-@make_exception_pickleable
-class IncompatibleRobstrideMotorModeError(Exception):
-    """Raised when attempting to command a motor with an incompatible run mode."""
-    def __init__(self, motor: 'RobstrideMotor', exp_mode: RobstrideRunMode):
-        curr_mode = motor.get_param(motor.PARAM_SET.run_mode)
-        msg = f"Motor \"{motor.config.name}\" is not in the correct run mode. Use `motor.set_run_mode()` to switch " \
-              f"to `{exp_mode.name}` mode first. Current mode: `{curr_mode}`."
-        super().__init__(msg)
+def _rob_is_float(param: RobParam[NumericType]) -> bool:
+    return param.dtype in (DataType.F32, DataType.F64)
 
 
-class RobstrideMotorConfig(MotorConfig, ComplianceModeConfig):
+def _rob_default(param: RobParam[NumericType], version: RobVersion) -> float:
+    return param.default_float[version] if _rob_is_float(param) else param.default_int[version]
+
+
+def _rob_max(param: RobParam[NumericType], version: RobVersion) -> float:
+    return param.max_float[version] if _rob_is_float(param) else param.max_int[version]
+
+
+class RobstrideMotorConfig(MotorConfig):
     """Configuration for a Robstride motor."""
-    version: RobstrideVersion = PyDField(**testdef(RobstrideVersion.RS01))
-    """The version of the Robstride motor. See `RobstrideVersion`"""
-    direction: Literal[1, -1] = PyDField(**testdef(1))
+    version: RobVersion = PyDField(json_schema_extra={TEST_DEFAULT: RobVersion.RS01})
+    """The version of the Robstride motor. See `RobVersion`"""
+    direction: Literal[1, -1] = PyDField(json_schema_extra={TEST_DEFAULT: 1})
     """The direction of the motor. 1 for clockwise, -1 for counterclockwise, as seen with the motor's shaft pointing
        towards you."""
-    max_angle_dx: float = PyDField(gt=0, le=tau, **testdef(1.1))
+    urdf_direction: Literal[1, -1] = PyDField(default=1)
+    """How the URDF joint `urdf_joint_name` relates to this motor's angle: 1 when they are equal, -1 when the URDF's is
+       the negative (the neck yaw and the steering motors turn the other way than their URDF joints). Reported by each
+       system's `describe()` for the ROS wrapper; the SDK itself always speaks the motor's frame."""
+    telemetry_size: int = PyDField(gt=0, default=16*KB)
+    """The size of the telemetry buffer for the motor."""
+    teensy_telemetry_max_size: int = PyDField(gt=0, le=0xFFFF, default=300)
+    """Cap sent to the Teensy for each parameter ring. Actual size might be smaller."""
+    max_angle_dx: float = PyDField(gt=0, le=tau, json_schema_extra={TEST_DEFAULT: 1.1})
     """The maximum allowed angle change in motor position before triggering compliance mode."""
-    max_torque: float = PyDField(gt=0, lt=1000, **testdef(1.1))
+    max_torque: float = PyDField(gt=0, lt=1000, json_schema_extra={TEST_DEFAULT: 1.1})
     """The maximum allowed torque the motor can apply in Newtons-meters."""
-    max_velocity: float = PyDField(gt=0, lt=1000, **testdef(1.1))
+    max_velocity: float = PyDField(gt=0, lt=1000, json_schema_extra={TEST_DEFAULT: 1.1})
     """The maximum allowed velocity the motor can apply in radians per second."""
-    max_acceleration: float = PyDField(gt=0, lt=1000, **testdef(1.1))
+    max_acceleration: float = PyDField(gt=0, lt=1000, default=50.0)
     """The maximum allowed acceleration the motor can apply in radians per second squared."""
-    angle_range: NumericRange = PyDField(**testdef(NumericRange(-tau, tau)))
-    """The expected total angle range of the actuator in radians."""
+    max_jerk: float = PyDField(gt=0, lt=1000, default=100.0)
+    """The maximum allowed jerk the motor can apply in radians per second cubed."""
+    angle_range: Tuple[float, float] = PyDField(json_schema_extra={TEST_DEFAULT: [-tau, tau]})
+    """The (min_angle, max_angle) range allowed for the motor."""
     calibration_config: RobstrideCalibrationConfig
     """The config for calibrating the motor."""
     calibration_timeout: float = PyDField(ge=0.0, le=120.0, default=20.0)
@@ -56,65 +86,133 @@ class RobstrideMotorConfig(MotorConfig, ComplianceModeConfig):
     """The timeout in seconds to wait for a message to be sent to the motor when blocking."""
     message_send_attempts: int = PyDField(gt=0, default=2)
     """The number of attempts to send a message to the motor when awaiting a response."""
-    loc_kp: float = PyDField(ge=0.0, le=100.0, default=8.0)
+    loc_kp: float = PyDField(ge=0.0, le=100.0, default=4.0)
     """The position mode kp value."""
+    spd_kp: float = PyDField(ge=0.0, le=10.0, default=2.0)
+    """The velocity mode kp value, and position-mode speed kp value."""
+    default_op_kp: float = PyDField(ge=0.0, le=100.0, default=8.0)
+    """The default operation mode kp value."""
+    default_op_kd: float = PyDField(ge=0.0, le=100.0, default=2.0)
+    """The default operation mode kd value."""
+    gravity_multiplier: float = PyDField(gt=0.0, lt=10.0, default=1.0)
+    """Multiplier to apply to gravity force calculations. Only used on motors having gravity calculated for them,
+       such as arm motors."""
+    impedance_kp: float = PyDField(ge=0.0, le=100.0, default=30.0)
+    """The operation mode kp value to use in impedance control."""
+    impedance_kd: float = PyDField(ge=0.0, le=100.0, default=5.0)
+    """The operation mode kd value to use in impedance control."""
+    impedance_position_filt_torque_alpha: float = PyDField(ge=0.0, le=1.0, default=0.5)
+    """EMA coefficient for residual torque in impedance position mode. 0 = pass-through, 1 = freeze the filter."""
+    impedance_position_delta_update: float = PyDField(gt=0.0, default=deg2rad(4.0))
+    """If the impedance setpoint is farther than this from the actual joint (rad), snap it to the joint."""
+    impedance_position_min_torque: float = PyDField(ge=0.0, default=1.0)
+    """Deadband on residual torque (Nm) before the impedance setpoint is integrated."""
+    impedance_position_d_filter: float = PyDField(gt=0.0, default=1.0)
+    """Divides residual torque to get the impedance setpoint velocity (Nm / (rad/s))."""
+    impedance_position_max_offset: float = PyDField(gt=0.0, default=deg2rad(8.0))
+    """Maximum absolute difference between impedance setpoint and actual position (rad)."""
 
     @pyd_model_validator(mode='after')
-    def validate_motor_id(self):
-        NumericRange(0, 0xFD).assert_in_range(self.id, obj_name="id")
+    def validate_motor_id(self) -> Self:
+        assert_in_range(self.id, (0, 0xFD), obj_name="id")
         return self
     
     @pyd_model_validator(mode='after')
-    def validate_angle_range_and_homing_offset(self):
-        if 0 not in self.angle_range:
+    def validate_angle_range_and_homing_offset(self) -> Self:
+        if not value_in_range(0, self.angle_range):
             raise ValueError(f"0 must be in angle_range as it's the home position: {self.angle_range}")
         return self
-    
-    @pyd_model_validator(mode='after')
-    def validate_param_bounds(self):
-        for param, name, bounds in [
-            (self.max_torque, "max_torque", RobstrideFeedbackMessageBounds.TORQUE_MAP[self.version]),
-            (self.max_velocity, "max_velocity", RobstrideFeedbackMessageBounds.VELOCITY_MAP[self.version]),
-            (self.max_acceleration, "max_acceleration", RPS.acc_set.range[self.version]),
-            (self.calibration_config.speed, "calibration_config.speed", RPS.spd_ref.range[self.version]),
-            (self.calibration_config.torque_threshold, "calibration_config.torque_threshold", 
-                RPS.torque.range[self.version]),
-        ]:
-            if param not in bounds:
-                raise ValueError(f"{name} `{param}` is not within bounds `{bounds}` for version `{self.version}`")
-        return self
 
 
-class RobstrideMotor(Motor[RobstrideMotorConfig, RobstrideParamSet, RobstrideParam[TRobParamVal], TRobParamVal]):
+class RobstrideMotor(Motor[RobstrideMotorConfig, _RobParameters]):
     """Class to control a Robstride motor."""
-    host_id: int = 0xAA
-    """The host ID to use when sending messages to the motor."""
-    has_dual_encoder: bool
-    """Whether the motor has a dual encoder."""
+
+    PARAMS = ROB_PARAMS
+    """The telemetry and write_param()/read_param() parameters for a Robstride motor."""
 
     _in_calibration: bool = False
     """Whether the actuator is currently being calibrated."""
+    _skip_write_param_checks: bool = False
+    """Host-side mirror of Teensy ``RobMotorConfig.skip_write_param_checks`` (preserved across re-init)."""
     calibration_state: RobstrideCalibrationState = RobstrideCalibrationState(calibrated=False)
     """The current calibration state of the motor."""
-    _skip_write_param_checks: bool = False
-    """Whether to skip safety checks when writing parameters. Do not modify, only used internally."""
+    initialized: bool = False
+    """Whether the motor has been fully initialized (set to True after motor endpoint found and params updated)."""
 
-    PARAM_SET: RobstrideParamSet = RobstrideParamSet()
-    """The parameter set for Robstride motors."""
-
-    def __init__(self, config: RobstrideMotorConfig, system: Optional['ActuatorSystem']) -> None:
+    def __init__(
+        self, config: RobstrideMotorConfig, system: 'ActuatorSystem[ActuatorSystemConfig, RobstrideMotor]'
+    ) -> None:
         super().__init__(config, system)
-        self.has_dual_encoder: bool = ROBSTRIDE_HAS_DUAL_ENCODER[self.config.version]
         self._admin: RobstrideAdminControl = RobstrideAdminControl(self)
+        self._init_teensy_motor(allow_reinit=False)
+    
+    def command_angle_range(self) -> Tuple[float, float]:
+        """The (min, max) angle the Teensy clamps commanded positions to: the measured hard-stop range once calibrated,
+        otherwise the configured `angle_range`."""
+        if self.calibration_state.calibrated:
+            return self.calibration_state.calibrated_angle_range
+        return self.config.angle_range
+
+    def _init_teensy_motor(self, allow_reinit: bool = False) -> None:
+        # One source for the clamp range (PR 12): read_state() reports position clipping against the same range.
+        cal_min, cal_max = self.command_angle_range()
+
+        init_payload = RobMotorInitPayload._STRUCT.pack(
+            self.id,
+            allow_reinit,
+            self._skip_write_param_checks,
+            self.config.version,
+            self.config.max_velocity,
+            self.config.max_torque,
+            self.config.max_acceleration,
+            cal_min,
+            cal_max,
+            self.calibration_state.homing_offset,
+            self.config.direction,
+            *self.telemetry.telem_inds,
+            self.config.teensy_telemetry_max_size,
+        )
+        self.comms.send_teensy_message(
+            TeensyCommandOpcode.CMD_ROB_INITIALIZE_MOTOR, init_payload, block=True, timeout=0.4
+        )
     
     def _on_endpoint_found(self) -> None:
         """Read all the parameters of the endpoint to populate the telemetry manager, then write default params."""
-        for param in [p for p in self.PARAM_SET if p.readable]:
-            self.read_param(param, block=True)
-        self.trigger_feedback_frame(block=True)
+        start_time = self.telemetry.get_latest_timestamp(self.PARAMS.FB_MODE, default=0)
+
+        # Read all the parameters (that we will not eventually read again when calling _write_default_params())
+        self.read_firmware_version(block=False)
+        time.sleep(_MSG_SPAM_DELAY_MS)
+        self.read_device_id(block=False)
+        time.sleep(_MSG_SPAM_DELAY_MS)
+
+        for param in [p for p in ROB_READABLE_PARAMS_LIST if p not in ROB_WRITABLE_PARAMS_LIST]:
+            self.read_param(param, block=False)
+            time.sleep(_MSG_SPAM_DELAY_MS)
+        
+        self.trigger_feedback_frame(block=False)
+
+        updated_params = ROB_READABLE_PARAMS_LIST + [ROB_PARAMS.FB_MODE]  # Mode accounts for all feedback params
+        def _all_params_read() -> bool:
+            for param in updated_params:  
+                if self.telemetry.get_latest_timestamp(param, default=0) < start_time:
+                    return False
+            return True
+
+        err_msg = f"Failed to read all parameters for motor {self.config.name}"
+        exponential_timeout(2.0, await_true=_all_params_read, start_delay=0.005, max_delay=0.01, msg=err_msg)
+
+        # Check to make sure the config version matches the firmware version
+        motor_version = int(self.get_firmware_version().split(".")[1])
+        if self.config.version != motor_version:
+            raise ValueError(f"[{self.config.name}] Motor firmware version {motor_version} does not "
+                             f"match config version {self.config.version}")
+        
+        # Write the default parameters
         self._write_default_params()
+        self.initialized = True
     
-    def _write_default_params(self, block: bool = True) -> None:
+    def _write_default_params(self) -> None:
         """Write a good set of default parameters to reset state. 
         
         These should not be able to move the motor, but allow it to be moved nicely in the future in case bad params 
@@ -128,63 +226,100 @@ class RobstrideMotor(Motor[RobstrideMotorConfig, RobstrideParamSet, RobstridePar
         - target current (iq_ref + limit_cur): max current limit
         - everything else: default values as defined in params.py
         """
-        self.disable(clear_faults=True, block=block)
-        self.set_run_mode(RobstrideRunMode.Operation, block=block)
-        self.write_param(self.PARAM_SET.vel_max, 0.0, block=block)  # Can't set spd_ref in operation mode
-        self.set_target_acceleration(self.config.max_acceleration, block=block)
-        self.set_limit_torque(self.config.max_torque, block=block)
-        self.set_target_current(self.PARAM_SET.limit_cur.range[self.config.version].max, block=block)
-        self.write_param(self.PARAM_SET.loc_kp, self.config.loc_kp, block=block)
+        # Make sure we are fully disabled first
+        self.disable(clear_faults=True, block=True)
+
+        default_params: List[RobParam[NumericType]] = [  # Params that we just set to their version's default values
+            ROB_PARAMS.CUR_KP, ROB_PARAMS.CUR_KI, ROB_PARAMS.CUR_FILT_GAIN, ROB_PARAMS.SPD_KI, ROB_PARAMS.SPD_FILT_GAIN,
+            ROB_PARAMS.ADD_OFFSET, ROB_PARAMS.EPSCAN_TIME, ROB_PARAMS.CAN_TIMEOUT, ROB_PARAMS.ZERO_STA, 
+            ROB_PARAMS.DAMPER,
+        ]
+        update_params: List[Tuple[RobParam[NumericType], NumericType]] = [  # Params that we set to specific values
+            (ROB_PARAMS.RUN_MODE, RobRunMode.OPERATION),
+            (ROB_PARAMS.VEL_MAX, 0.0),
+            (ROB_PARAMS.ACC_RAD, self.config.max_acceleration),
+            (ROB_PARAMS.ACC_SET, self.config.max_acceleration),
+            (ROB_PARAMS.LIMIT_TORQUE, self.config.max_torque),
+            (ROB_PARAMS.IQ_REF, _rob_max(ROB_PARAMS.LIMIT_CUR, self.config.version)),
+            (ROB_PARAMS.LIMIT_CUR, _rob_max(ROB_PARAMS.LIMIT_CUR, self.config.version)),
+            (ROB_PARAMS.LOC_KP, self.config.loc_kp),
+            (ROB_PARAMS.SPD_KP, self.config.spd_kp),
+        ]
+        set_params = [(p, _rob_default(p, self.config.version)) for p in default_params] + update_params
 
         # Write param defaults for these params
-        default_params = [
-            self.PARAM_SET.cur_kp, self.PARAM_SET.cur_ki, self.PARAM_SET.cur_filt_gain, 
-            self.PARAM_SET.spd_kp, self.PARAM_SET.spd_ki, self.PARAM_SET.spd_filt_gain, self.PARAM_SET.add_offset,
-            self.PARAM_SET.epscan_time, self.PARAM_SET.can_timeout, self.PARAM_SET.zero_sta, self.PARAM_SET.damper,
-        ]
-        for p in default_params:
-            self.write_param(p, p.default[self.config.version], block=block)
+        start_time = self.telemetry.get_latest_timestamp(ROB_PARAMS.FB_MODE, default=0)
+        for p, v in set_params:
+            self.write_param(p, v, block=False)
+            time.sleep(_MSG_SPAM_DELAY_MS)
+        
+        # Trigger a read param of all params, so we can check that the ones we wrote are correctly written
+        # Also if there are ones we didn't write, we can read them to populate the telemetry manager.
+        time.sleep(0.015)
+        for p in ROB_READABLE_PARAMS_LIST:
+            self.read_param(p, block=False)
+            time.sleep(_MSG_SPAM_DELAY_MS)
+
+        def _all_params_written() -> bool:
+            """Makes sure we get a response after writing with the new value matching the expected value."""
+            for param, v in set_params:
+                if self.telemetry.get_latest_timestamp(param, default=0) < start_time \
+                    or abs(self.telemetry[param, -1] - v) > CHECKED_PARAM_TOLERANCE:
+                    return False
+            return True
+        
+        err_msg = f"Failed to write all default parameters for motor {self.config.name}"
+        exponential_timeout(2.0, await_true=_all_params_written, start_delay=0.005, max_delay=0.01, msg=err_msg)
     
-    def _calibrate(self, allow_load: bool = None, only_load: bool = False, home: bool = True) -> None:
+    def _calibrate(self, load_calibration: Optional[bool] = None, only_load: bool = False, home: bool = True) -> None:
         """Calibrate the actuator.
         
         Args:
-            allow_load: If True, allow the actuator to load calibration state from file instead of recalibrating. If
-                None, use the motor's config's `allow_load_calibration` value.
-            only_load: If True, only load calibration state from file, do not recalibrate. `allow_load` must be True.
+            load_calibration: If True, load calibration state from file instead of recalibrating. None uses
+                ``config.load_calibration``.
+            only_load: If True, only load calibration state, do not recalibrate. `load_calibration` must be True.
             home: If True, home the motor after calibration.
         """
-        if allow_load is None:
-            allow_load = self.config.calibration_config.allow_load_calibration
-        
+        if load_calibration is None:
+            load_calibration = self.config.load_calibration
         if not self.config.requires_calibration:
             return
-        if only_load and not allow_load:
+        if only_load and not load_calibration:
             raise ValueError(f"[{self.config.name}] Cannot only load calibration state without allowing load")
         
-        if allow_load and self._calibration_state_path().exists():
+        if load_calibration and self._calibration_state_path().exists():
             # Robstride motor encodes sometimes jump by +-2pi when power cycling. Shift to account for this.
             cal_state = RobstrideCalibrationState.json_load(self._calibration_state_path())
             self.calibration_state = cal_state
-            pos = self.read_param(self.PARAM_SET.mech_pos, block=True)
+            debug(f"[{self.config.name}] Loaded calibration state: {cal_state}")
+
+            # Push loaded calibration state so if we read position and need to shift, the shift is in correct frame.
+            self._init_teensy_motor(allow_reinit=True)
+            pos = self.read_param_await(ROB_PARAMS.FB_POSITION)
 
             # Check if a shift will put the motor back into position
-            if pos > cal_state.calibrated_angle_range.max:
-                if pos - tau not in cal_state.calibrated_angle_range:
+            if pos > cal_state.calibrated_angle_range[1]:
+                if not value_in_range(pos - tau, cal_state.calibrated_angle_range):
                     raise ValueError(f"[{self.config.name}] Motor physical position {pos} is out of calibrated angle "
                                      f"range: {cal_state.calibrated_angle_range}. Shifting by 2pi didn't fix it.")
                 cal_state = cal_state.model_copy(update={'homing_offset': cal_state.homing_offset + tau})
-            elif pos < cal_state.calibrated_angle_range.min:
-                if pos + tau not in cal_state.calibrated_angle_range:
+            elif pos < cal_state.calibrated_angle_range[0]:
+                if not value_in_range(pos + tau, cal_state.calibrated_angle_range):
                     raise ValueError(f"[{self.config.name}] Motor physical position {pos} is out of calibrated angle "
                                      f"range: {cal_state.calibrated_angle_range}. Shifting by 2pi didn't fix it.")
                 cal_state = cal_state.model_copy(update={'homing_offset': cal_state.homing_offset - tau})
             
-            debug(f"[{self.config.name}] Loaded (possibly shifted) calibration state: {cal_state}")
             self.calibration_state = cal_state
+            self._init_teensy_motor(allow_reinit=True)  # We can just always reinit, no problem reinit-ing twice
+            debug(f"[{self.config.name}] Final (possibly shifted) calibration state: {cal_state}")
             return
         elif only_load:
             raise ValueError(f"[{self.config.name}] Could not load calibration state, path doesn't exist")
+        
+        if load_calibration:
+            info(f"[{self.config.name}] Calibration state file did not exist at: {self._calibration_state_path()}")
+        else:
+            info(f"[{self.config.name}] `load_calibration` was False, so we are force-recalibrating")
         
         calibrate_robstride_motor(self, home=home)
     
@@ -193,322 +328,352 @@ class RobstrideMotor(Motor[RobstrideMotorConfig, RobstrideParamSet, RobstridePar
         info(f"[{self.config.name}] Setting calibration state: {state}")
         self.calibration_state = state
         self.calibration_state.json_dump(self._calibration_state_path())
-    
-    def _safe_stop_compliance_mode_step(self) -> None:
-        """Do not call directly. Called by the ActuatorSystem to do a single step update while in compliance mode."""
-        # If torque is too high, change our new proposed position in the direction of the torque
-        torque = self.get_param(self.PARAM_SET.torque, default=0.0)
-        if abs(torque) > self.config.compliance_mode_torque_threshold:
-            proposed_new_pos = self._last_compliance_pos + torque * -self.config.compliance_mode_update_dx
-            if proposed_new_pos in self.calibration_state.calibrated_angle_range:
-                self._last_compliance_pos = proposed_new_pos
-        
-        self._skip_write_param_checks = True
-        self.write_param(self.PARAM_SET.loc_ref, self._last_compliance_pos, block=True)
-        self._skip_write_param_checks = False
-    
-    def _safe_stop_compliance_mode_init(self) -> None:
-        """Do not call directly. Called by the ActuatorSystem to initialize compliance mode for the motor."""
-        self.set_run_mode(RobstrideRunMode.Position)
-        self.set_target_velocity(self.config.compliance_mode_max_velocity)
-        self.enable()
-        self._safe_stop_compliance_mode_step()
 
-    def _update_param(
-        self, param: RobstrideParam[TRobParamVal], value: TRobParamVal, timestamp: Optional[FeatherTime] = None
+        # Update the teensy motor with the new calibration state
+        self._init_teensy_motor(allow_reinit=True)
+    
+    def _send(
+        self,
+        opcode: TeensyCommandOpcode,
+        payload: bytes,
+        block: bool = False,
+        await_param: Optional[RobParam[NumericType]] = None,
+        await_value: Optional[NumericType] = None,
     ) -> None:
-        """Update the property with the given value."""
-        if param in ROBSTRIDE_DIRECTION_PARAMS:
-            value = value * self.config.direction
-        if param in ROBSTRIDE_LOCATION_PARAMS:  # Subtract homing offset to convert back to our coordinates
-            value = value - self.calibration_state.homing_offset
-        self.telemetry.append(param, value, timestamp if timestamp is not None else currtime())
-    
-    def get_param(self, param: RobstrideParam[TRobParamVal], default: U = SENTINEL) -> Union[TRobParamVal, U]:
-        """Get the latest stored value for a property in this motor
+        """Send a message to the motor and possibly await a response for a telemetry parameter.
         
-        Args:
-            param: the parameter to get the latest value for
-            default: the value to return if the buffer is empty. If no default is provided, an error will be raised
-        """
-        return self.telemetry.get_latest_value(param, default=default)
+        Will always wait for `self.config.message_block_timeout` seconds. Will attempt to send the message 
+        `self.config.message_send_attempts` times.
 
-    def _msg_can_id(self, op: RobstrideMotorMsg, host_id: Union[int, bytes, None] = None, e_byte: int = 0) -> int:
-        """Build a CAN ID for a Robstride motor message.
-        
         Args:
-            op: The operation to build the CAN ID for.
-            host_id: The host ID to build the CAN ID for. If int, then data will be checked to be within valid bounds.
-                If you wish to skip this check, pass it as a bytes object with one element. This is needed for flashing
-                the motor's firmware since we use this host ID to store some data about number of packets sent.
-            e_byte: The extra byte to build the CAN ID for.
+            opcode: Teensy command code.
+            payload: Bytes to send to the motor.
+            block: If True, wait for a telemetry update on ``await_param``.
+            await_param: Telemetry parameter whose timestamp indicates a response. Required when ``block``.
+            await_value: If set, also require the latest value to match within ``CHECKED_PARAM_TOLERANCE``.
         """
-        if isinstance(host_id, bytes):
-            assert len(host_id) == 1, f"[{self.config.name}] host_id must be 1 byte, got {len(host_id)}"
-            host_id = host_id[0]
-            if host_id > 0xFF:
-                raise ValueError(f"[{self.config.name}] e_byte must be less than 0xFF, got {host_id}")
-        else:
-            host_id = self.host_id if host_id is None else host_id
-            if host_id > 0xFD:
-                raise ValueError(f"[{self.config.name}] host_id must be less than 0xFD, got {host_id}")
-        
-        return (op.value << 24) | (e_byte << 16) | (host_id << 8) | self.config.id
-    
-    def _send_await(
-        self, op: RobstrideMotorMsg, data: bytes, param: RobstrideParam[TRobParamVal], block: bool = False
-    ) -> Optional[TRobParamVal]:
-        """Send a message to the motor and possibly await a response for a telemetry parameter."""
+        if block and await_param is None:
+            raise ValueError("await_param must be provided if block is True")
+
         if not block:
-            return self._send(op, data)
-        
-        start_time = self.telemetry.get_latest_timestamp(param, default=currtime() * 1_000_000_000)
-        
-        def _f():
-            if self.telemetry.get_latest_timestamp(param, default=start_time) > start_time:
-                return self.telemetry.get_latest_value(param)
-            return None
-        
-        timeout = self.config.message_block_timeout
-        attempts = self.config.message_send_attempts
-        return self.comms.cansend_await(
-            self.config.endpoint, True, self._msg_can_id(op), data, self.uid, _f, timeout=timeout, attempts=attempts
-        )
-    
-    def _send(self, op: RobstrideMotorMsg, data: bytes, h_id: Union[int, bytes, None] = None, e_byte: int = 0) -> None:
-        """Send a CAN message to the motor."""
-        self.comms.cansend(self.config.endpoint, True, self._msg_can_id(op, h_id, e_byte), data, self.uid)
-    
-    def get_device_id(self, block: bool = False) -> int:
-        """Get the device id of the motor."""
-        return self._send_await(RobstrideMotorMsg.GetDeviceId, bytes([0] * 8), self.PARAM_SET.device_id, block)
+            self.comms.send_teensy_message(opcode, payload)
+            return
 
-    def enable(self, block: bool = False) -> None:
-        """Send 'enable' command to the motor. If `block`, block until response is received and return it."""
-        mode = self._send_await(RobstrideMotorMsg.Enable, bytes([0] * 8), self.PARAM_SET.mode, block)
-        if block and mode != RobstrideMotorMode.Run:
-            raise RuntimeError(f"[{self.config.name}] Failed to enable motor: mode = {mode}")
-    
-    def save_motor_data(self, block: bool = False) -> None:
-        """Save the motor data to the motor."""
-        self._send_await(RobstrideMotorMsg.SaveMotorData, bytes([1, 2, 3, 4, 5, 6, 7, 8]), self.PARAM_SET.mode, block)
+        assert await_param is not None, "await_param must be provided if block is True"
+        start_time = self.telemetry.get_latest_timestamp(await_param, default=0.0)
 
-    def disable(self, clear_faults: bool = False, block: bool = False):
+        def _done() -> bool:
+            if self.telemetry.get_latest_timestamp(await_param, default=start_time) <= start_time:
+                return False
+            if await_value is None:
+                return True
+            return bool(abs(self.telemetry[await_param, -1] - await_value) < CHECKED_PARAM_TOLERANCE)
+
+        for _attempt in range(self.config.message_send_attempts):
+            self.comms.send_teensy_message(opcode, payload)
+            try:
+                exponential_timeout(self.config.message_block_timeout, await_true=_done, start_delay=0.001)
+                return
+            except TimeoutError:
+                continue
+
+        raise TimeoutError(f"[{self.config.name}] Failed to send message {opcode.name} after "
+                           f"{self.config.message_send_attempts} attempts")
+    
+    def get_device_id(self) -> int:
+        """Get the device id of the motor.
+        
+        If we haven't read the device id yet, read it from the motor. Otherwise, return the cached value.
+        """
+        device_id = int(self.telemetry.get_latest_value(ROB_PARAMS.DEVICE_ID, default=0))
+        if device_id == 0:
+            return ensure(self.read_device_id(block=True))
+        return device_id
+
+    def read_device_id(self, block: bool = False) -> Optional[int]:
+        """Get the device id of the motor.
+
+        The id is the 8 CAN data bytes of the broadcast reply, interpreted as a big-endian integer.
+
+        Args:
+            block: If True, block until the id is stored and return it.
+        """
+        payload = RobGetDeviceIdPayload._STRUCT.pack(self.id, self.config.endpoint)
+        self._send(TeensyCommandOpcode.CMD_ROB_GET_DEVICE_ID, payload, block, ROB_PARAMS.DEVICE_ID)
+        if block:
+            return int(self.telemetry[ROB_PARAMS.DEVICE_ID, -1])
+        return None
+    
+    def _fmt_firmware_version(self, version_int: int) -> str:
+        """Format the firmware version int into the form '<major>.<version>.<minor>.<micro>'"""
+        data = int(version_int).to_bytes(8, "little", signed=False)
+        return f"{data[3]}.{data[4]}.{data[5]}.{data[6]}"
+    
+    def get_firmware_version(self) -> str:
+        """Returns the firmware version of the motor in the form "<major>.<version>.<minor>.<micro>", where <version>
+           matches the robstride motor version number.
+        
+        If we haven't read the firmware version yet, read it from the motor. Otherwise, return the cached value.
+        """
+        version_int = int(self.telemetry.get_latest_value(ROB_PARAMS.FIRMWARE_VERSION, default=0))
+        if version_int == 0:
+            return ensure(self.read_firmware_version(block=True))
+        return self._fmt_firmware_version(version_int)
+
+    def read_firmware_version(self, block: bool = False) -> Optional[str]:
+        """Read the motor firmware version from the motor.
+
+        The Teensy stores the version bytes in ``FIRMWARE_VERSION`` telemetry.
+
+        It is stored as big-endian bytes in the form: <0x00><0x00><'V'><major><version><minor><micro><0x07>, where
+        <version> matches the robstride motor version number.
+
+        If you use `block=True`, this will return a string in the form "<major>.<version>.<minor>.<micro>".
+
+        Args:
+            block: If True, block until the version is stored and return it.
+        """
+        payload = RobGetFirmwareVersionPayload._STRUCT.pack(self.id, self.config.endpoint)
+        self._send(TeensyCommandOpcode.CMD_ROB_GET_FIRMWARE_VERSION, payload, block, ROB_PARAMS.FIRMWARE_VERSION)
+        if block:
+            return self._fmt_firmware_version(int(self.telemetry[ROB_PARAMS.FIRMWARE_VERSION, -1]))
+        return None
+    
+    def enable(self, block: bool = False, **kwargs: Any) -> None:
+        """Send 'enable' command to the motor.
+
+        Args:
+            block: If True, block until the response is received and we know the motor is enabled.
+            **kwargs: Ignored.
+        """
+        payload = RobEnablePayload._STRUCT.pack(self.id, self.config.endpoint)
+        self._send(TeensyCommandOpcode.CMD_ROB_ENABLE, payload, block, ROB_PARAMS.FB_MODE, RobMotorMode.RUN)
+
+    def disable(self, clear_faults: bool = False, block: bool = False, **kwargs: Any) -> None:
         """Send the 'disable' command to the motor.
-        
+
         Args:
             clear_faults: If True, clear the fault bits in the disable command.
             block: If True, block until response is received and return it.
+            **kwargs: Ignored.
         """
-        data = bytes([1] + [0] * 7) if clear_faults else bytes([0] * 8)
-        mode = self._send_await(RobstrideMotorMsg.Disable, data, self.PARAM_SET.mode, block)
-        if block and self.get_param(self.PARAM_SET.mode) != mode:
-            raise ValueError(f"[{self.config.name}] Failed to disable motor. Recieved: "
-                             f"{self.get_param(self.PARAM_SET.mode)}, expected mode: {mode}")
+        payload = RobDisablePayload._STRUCT.pack(self.id, self.config.endpoint, clear_faults)
+        self._send(TeensyCommandOpcode.CMD_ROB_DISABLE, payload, block, ROB_PARAMS.FB_MODE, RobMotorMode.RESET)
+
+    def set_skip_write_param_checks(self, skip: bool, block: bool = True) -> None:
+        """Enable/disable Teensy-side write-param range/clamp checks for this motor.
+
+        When ``skip`` is True, ``CMD_ROB_WRITE_PARAM`` skips motor config limits and default
+        param range checks (used during calibration / admin probing). This only affects the
+        Teensy ``RobMotorConfig.skip_write_param_checks`` flag — it does not change motor firmware.
+
+        Args:
+            skip: If True, skip write-param checks on the Teensy.
+            block: If True, wait for the Teensy success/error response.
+        """
+        self._skip_write_param_checks = skip
+        payload = RobSetSkipWriteParamChecksPayload._STRUCT.pack(self.id, self.config.endpoint, skip)
+        self.comms.send_teensy_message(
+            TeensyCommandOpcode.CMD_ROB_SET_SKIP_WRITE_PARAM_CHECKS, payload, block=block
+        )
     
-    def set_active_reporting(self, active: bool, scan_time_ms: int = 10, block: bool = False):
+    def set_active_reporting(self, active: bool, scan_time_ms: int = 10, block: bool = False) -> None:
         """Turn on/off active reporting for the motor.
-        
+
         Args:
             active: If True, turn on active reporting. False to disable.
-            scan_time_ms: Time between feedback messages. Minimum is 10ms, max is 327680ms (about 5.5 mins). Note: The 
+            scan_time_ms: Time between feedback messages. Minimum is 10ms, max is 327680ms (about 5.5 mins). Note: The
                 motor only supports multiples of 5ms, so actual scan time is rounded down to the nearest 5ms.
+            block: If True, block until the response is received and we've checked the value was successfully written.
         """
-        NumericRange(10, 327680).assert_in_range(scan_time_ms, obj_name="scan_time_ms")
-        self.write_param(self.PARAM_SET.epscan_time, int(scan_time_ms) // 5 - 1)  # 1 = 10ms, +1 = +5ms
-        data = bytes([1, 2, 3, 4, 5, 6, 1 if active else 0, 8])
-        return self._send_await(RobstrideMotorMsg.SetMotorActiveReporting, data, self.PARAM_SET.mode, block)
+        if scan_time_ms < 10 or scan_time_ms > 327680:
+            raise ValueError(f"Invalid scan time: {scan_time_ms}ms. Must be between 10ms and 327680ms.")
+
+        # For the motor, 1 = 10ms, +1 = +5ms
+        scan_time = int(scan_time_ms) // 5 - 1
+        self.write_param(ROB_PARAMS.EPSCAN_TIME, scan_time, block=block, check=block)
+
+        payload = RobSetActiveReportingPayload._STRUCT.pack(self.id, self.config.endpoint, active)
+        self._send(TeensyCommandOpcode.CMD_ROB_SET_ACTIVE_REPORTING, payload, block, ROB_PARAMS.FB_MODE)
     
     def zero_position(self, block: bool = False) -> None:
         """Set the zero position for the motor."""
-        self._send_await(RobstrideMotorMsg.ZeroPos, bytes([0x01] + [0] * 7), self.PARAM_SET.mech_pos, block)
+        payload = RobZeroPositionPayload._STRUCT.pack(self.id, self.config.endpoint)
+        self._send(TeensyCommandOpcode.CMD_ROB_ZERO_POSITION, payload, block, ROB_PARAMS.FB_MODE)
 
-    def read_param(self, param: RobstrideParam[TRobParamVal], block: bool = False) -> Optional[TRobParamVal]:
-        """Read a parameter from the motor. If `block`, block until the response is received and return it."""
-        return self._send_await(RobstrideMotorMsg.ReadParam, param.id.to_bytes(2, "little") + _ZB6, param, block)
-
-    def write_param(self, param: RobstrideParam[TRobParamVal], value: TRobParamVal, block: bool = False, clamp_values: bool = False) -> None:
-        """Write a parameter value to the specified motor.
+    def read_param(
+        self, param: RobParam[TNum], block: bool = False, _await_value: Optional[NumericType] = None
+    ) -> Optional[TNum]:
+        """Read a parameter from the motor. 
         
+        Args:
+            param: The parameter to read.
+            block: If True, block until the response is received and return it.
+            _await_value: Used internally to await a specific value. Should not be used directly. Will only send one
+                read request and expect the response to be this value.
+        """
+        # Feedback params are not readable via READ_PARAM; request a feedback frame instead.
+        if param.pcode in ROB_FEEDBACK_PARAMS_PCODES:
+            self.trigger_feedback_frame(block=block)
+            return self.telemetry[param, -1] if block else None
+        elif param == ROB_PARAMS.DEVICE_ID:
+            self.read_device_id(block=block)
+            if block:
+                return self.telemetry[param, -1]
+            return None
+
+        payload = RobReadParamPayload._STRUCT.pack(self.id, self.config.endpoint, param.pcode)
+        self._send(TeensyCommandOpcode.CMD_ROB_READ_PARAM, payload, block, param, await_value=_await_value)
+        if block:
+            return self.telemetry[param, -1]
+        return None
+
+    def read_param_await(self, param: RobParam[TNum]) -> TNum:
+        """Read a parameter from the motor, awaiting a response and returning it's value
+        
+        Args:
+            param: The parameter to read.
+        """
+        return ensure(self.read_param(param, block=True))
+
+    def write_param(
+        self, param: RobParam[TNum], value: NumericType, block: bool = False, clamp: bool = False, check: bool = False
+    ) -> None:
+        """Write a parameter value to the specified motor.
+
         Args:
             param: The parameter to write the value to.
             value: The value to write to the parameter.
-            block: If True, block until the response is received and we've checked that the value was successfully written.
-            clamp_values: If True, clamp the value to the range of the parameter.
+            block: If True, block until the response is received.
+            clamp: If True, clamp the value to the range of the parameter.
+            check: If True, perform a readback to check that the value was successfully written.
         """
-        # If we are not forcing, check that the value is within acceptable bounds
-        if not self._in_calibration and not self._skip_write_param_checks:
-            if self.system is not None and self.system.in_safe_stop():
-                raise UnsafeCommandError("Commands currently blocked - in safe stop")
-            if not param.is_within_range(value, self.config.version):
-                raise ValueError(f"[{self.config.name}] Value {value} out of range for {param.name}: "
-                                 f"{param.range[self.config.version]}")
-
-            if param in set([self.PARAM_SET.limit_spd, self.PARAM_SET.vel_max, self.PARAM_SET.spd_ref]):
-                value = _maybe_clamp(value, -self.config.max_velocity, self.config.max_velocity, clamp_values, self.config.name, "velocity")
-            elif param is self.PARAM_SET.limit_torque:
-                value = _maybe_clamp(value, -self.config.max_torque, self.config.max_torque, clamp_values, self.config.name, "torque")
-            elif param is self.PARAM_SET.acc_rad or param is self.PARAM_SET.acc_set:
-                value = _maybe_clamp(value, -self.config.max_acceleration, self.config.max_acceleration, clamp_values, self.config.name, "acceleration")
-            elif param is self.PARAM_SET.loc_ref:
-                a_range = self.calibration_state.calibrated_angle_range
-                value = _maybe_clamp(value, a_range.min, a_range.max, clamp_values, self.config.name, "position")
-        
-        t_val = value
-
-        # Need to do this since Robstride motors don't update vel_max register value when you send 0 (even though
-        # it does stop the motor). But, if you pass a very small value, it still stops and updates.
-        if param is RPS.vel_max and t_val == 0.0:
-            t_val = 1e-30
-        
-        # Add homing offset to position. Offset is calculated pre-direction so do it before direction correction
-        if param in ROBSTRIDE_LOCATION_PARAMS:
-            t_val = t_val + self.calibration_state.homing_offset
-
-        # Take into account our direction
-        if param in ROBSTRIDE_DIRECTION_PARAMS:
-            t_val = t_val * self.config.direction
-        
-        # We await mode since it sends a feedback frame in response
-        self._send_await(RobstrideMotorMsg.WriteParam, param.build(t_val), RPS.mode, block=block)
-        if block:
-            read_val = self.read_param(param, block=True)
-            if abs(read_val - value) > CHECKED_PARAM_TOLERANCE:
-                raise ValueError(f"[{self.config.name}] Failed to write parameter `{param.name}` to {value} "
-                                 f"[after transformations: {t_val}] on motor \"{self.config.name}\". Recieved: "
-                                 f"{read_val}, expected: {value}")
-        
-    def _clamp_warn_limit(self, value: float, range: NumericRange, limit_name: str) -> float:
-        """Clamp the value to the range and warn if it is outside the range."""
-        if value not in range and not self._in_calibration:
-            warning(f"[{self.config.name}] Value {value} not in range {range} for {limit_name}")
-            return range.clamp(value)
-        return value
+        payload = RobWriteParamPayload._STRUCT.pack(self.id, self.config.endpoint, param.pcode, value, clamp)
+        self._send(TeensyCommandOpcode.CMD_ROB_WRITE_PARAM, payload, block, ROB_PARAMS.FB_MODE)
+        if check:
+            self.read_param(param, block=True, _await_value=value)
     
-    def trigger_feedback_frame(self, block: bool = False) -> None:
-        """Trigger a feedback frame for the motor."""
-        self._send_await(RobstrideMotorMsg.WriteParam, self.PARAM_SET.can_timeout.build(0), self.PARAM_SET.mode, block)
-    
-    def set_run_mode(self, run_mode: RobstrideRunMode, block: bool = False) -> None:
-        """Set the run mode for the specified motor."""
-        self.write_param(self.PARAM_SET.run_mode, run_mode, block=block)
-    
-    def set_limit_torque(self, limit_torque: float, block: bool = False) -> None:
-        """Set the limit torque for the motor. If `block`, block until the response is received and we've
-           checked that the value was successfully written."""
-        self.write_param(self.PARAM_SET.limit_torque, limit_torque, block=block)
+    def trigger_feedback_frame(self, update_hz: Optional[float] = None, block: bool = False) -> None:
+        """Trigger a feedback frame for the motor.
+
+        Args:
+            update_hz: Only trigger the feedback frame if the last feedback frame was more than 1/update_hz seconds ago.
+            block: If True, block until the response is received and we've checked the value was successfully written.
+        """
+        if update_hz is not None:
+            ts = self.telemetry.get_latest_timestamp(ROB_PARAMS.FEEDBACK_TS, default=0.0)
+            if ts + 1.0 / update_hz > currtime():
+                return
+        self.write_param(ROB_PARAMS.CAN_TIMEOUT, 0, block=block)
+
+    def set_run_mode(self, run_mode: RobRunMode, block: bool = False, check: bool = False) -> None:
+        """Set the run mode for the specified motor.
+
+        ``block`` waits for a feedback frame. ``check`` reads the parameter back and waits until it matches.
+        """
+        self.write_param(ROB_PARAMS.RUN_MODE, int(run_mode), block=block, check=check)
+
+    def set_limit_torque(self, limit_torque: float, block: bool = False, check: bool = False) -> None:
+        """Set the limit torque for the motor.
+
+        ``block`` waits for a feedback frame. ``check`` reads the parameter back and waits until it matches.
+        """
+        self.write_param(ROB_PARAMS.LIMIT_TORQUE, limit_torque, block=block, check=check)
 
     def set_target_position(
-        self, target_position: float, block: bool = False, await_position: bool = False, await_timeout: float = 1.0
+        self,
+        target_position: float,
+        block: bool = False,
+        await_position: bool = False,
+        await_timeout: float = 1.0,
+        check: bool = False,
     ) -> None:
-        """Set the target position for this motor. If `block`, block until the response is received and we've
-           checked that the value was successfully written.
+        """Set the target position for this motor.
 
         Args:
             target_position: The target position to set in radians.
-            block: If True, block until the response is received and we've checked the value was successfully written.
+            block: If True, wait for a feedback frame after the write.
             await_position: If True, wait for the motor to reach the target position.
             await_timeout: The timeout in seconds to wait for the motor to reach the target position.
+            check: If True, read ``LOC_REF`` back and wait until it matches ``target_position``.
         """
-        self.write_param(self.PARAM_SET.loc_ref, target_position, block=block)
+        self.write_param(ROB_PARAMS.LOC_REF, target_position, block=block, check=check)
         if await_position:
-            self.await_param(self.PARAM_SET.mech_pos, target_position, 0.01, check_errors=True, timeout=await_timeout)
-    
-    def set_target_velocity(self, target_velocity: float, block: bool = False) -> None:
-        """Set the target velocity for this motor. If `block`, block until the response is received and we've 
-           checked that the value was successfully written."""
-        # NOTE: we have to split it up by run mode since we can't write to some params if not in that mode
-        run_mode = self.read_param(self.PARAM_SET.run_mode, block=True)
-        if run_mode == RobstrideRunMode.Operation:
+            self.await_param(ROB_PARAMS.FB_POSITION, target_position, 0.01, check_errors=True, timeout=await_timeout)
+
+    def set_target_velocity(self, target_velocity: float, block: bool = False, check: bool = False) -> None:
+        """Set the target velocity for this motor.
+
+        ``block`` waits for a feedback frame. ``check`` reads the written speed parameter back and waits until it
+        matches.
+        """
+        last_rm_time = self.telemetry.get_latest_timestamp(ROB_PARAMS.RUN_MODE, default=0.0)
+        if timediff(last_rm_time) > 0.5:  # Only require a check if the run mode hasn't updated recently
+            self.read_param_await(ROB_PARAMS.RUN_MODE)
+
+        run_mode = RobRunMode(self.telemetry[ROB_PARAMS.RUN_MODE, -1])
+
+        if run_mode == RobRunMode.OPERATION:
             raise ValueError(f"[{self.config.name}] Cannot set target velocity in operation mode on motor "
                              f"\"{self.config.name}\". ")
-        elif run_mode == RobstrideRunMode.Position:
-            self.write_param(self.PARAM_SET.vel_max, abs(target_velocity), block=block)
-        elif run_mode == RobstrideRunMode.Velocity:
-            self.write_param(self.PARAM_SET.spd_ref, target_velocity, block=block)
-        elif run_mode == RobstrideRunMode.Current:
+        elif run_mode == RobRunMode.POSITION_PP:
+            self.write_param(ROB_PARAMS.VEL_MAX, abs(target_velocity), block=block, check=check)
+        elif run_mode == RobRunMode.VELOCITY:
+            self.write_param(ROB_PARAMS.SPD_REF, target_velocity, block=block, check=check)
+        elif run_mode == RobRunMode.CURRENT:
             raise ValueError(f"[{self.config.name}] Cannot set target velocity in current mode on motor "
                              f"\"{self.config.name}\". ")
         else:
             raise ValueError(f"[{self.config.name}] Invalid run mode {run_mode} on motor \"{self.config.name}\". ")
     
-    def set_target_acceleration(self, target_acceleration: float, block: bool = False) -> None:
-        """Set the target acceleration for this motor. If `block`, block until the response is received and 
-           we've checked that the value was successfully written."""
-        self.write_param(self.PARAM_SET.acc_rad, target_acceleration, block=block)
-        self.write_param(self.PARAM_SET.acc_set, target_acceleration, block=block)
-    
-    def set_target_current(self, target_current: float, block: bool = False) -> None:
-        """Set the target current for this motor. If `block`, block until the response is received and we've
-           checked that the value was successfully written."""
-        self.write_param(self.PARAM_SET.iq_ref, target_current, block=block)
-        self.write_param(self.PARAM_SET.limit_cur, target_current, block=block)
+    def set_target_acceleration(self, target_acceleration: float, block: bool = False, check: bool = False) -> None:
+        """Set the target acceleration for this motor.
+
+        ``block`` waits for a feedback frame. ``check`` reads both acceleration parameters back and waits until they
+        match.
+        """
+        self.write_param(ROB_PARAMS.ACC_RAD, target_acceleration, block=block, check=check)
+        self.write_param(ROB_PARAMS.ACC_SET, target_acceleration, block=block, check=check)
+
+    def set_target_current(self, target_current: float, block: bool = False, check: bool = False) -> None:
+        """Set the target current for this motor.
+
+        ``block`` waits for a feedback frame. ``check`` reads both current parameters back and waits until they match.
+        """
+        self.write_param(ROB_PARAMS.IQ_REF, target_current, block=block, check=check)
+        self.write_param(ROB_PARAMS.LIMIT_CUR, target_current, block=block, check=check)
 
     def operation_command(
-        self, torque: float, angle: float, velocity: float, kp: float, kd: float, force: bool = False, clamp_values: bool = False
+        self, torque: float, angle: float, velocity: float, kp: float, kd: float, clamp: bool = False
     ) -> None:
         """Send an operation control command to the motor.
-        
+
         Args:
             torque: The target torque in Newtons-meters.
             angle: The target angle in radians.
             velocity: The target velocity in radians per second.
             kp: The proportional gain.
             kd: The derivative gain.
-            force: If True, don't check that the values are within the range.
-            clamp_values: If True, clamp the values to the range. Will not clamp if force is True.
+            clamp: If True, clamp the values to the range. Will not clamp if force is True.
         """
-        version = self.config.version.value
-
-        # Pull out param range maps and check that the values are within the range
-        torque_dist_div, torque_max, torque_min = _TORQUE_MAP[version]
-        vel_dist_div, vel_max, vel_min = _VELOCITY_MAP[version]
-        kp_dist_div, kp_max, kp_min = _KP_MAP[version]
-        kd_dist_div, kd_max, kd_min = _KD_MAP[version]
-
-        kp = _maybe_clamp(kp, kp_min, kp_max, clamp_values, self.config.name, "kp")
-        kd = _maybe_clamp(kd, kd_min, kd_max, clamp_values, self.config.name, "kd")
-        
-        if not force:
-            if self.system is not None and self.system.in_safe_stop():
-                raise UnsafeCommandError("Commands currently blocked - in safe stop")
-
-            conf_torque, conf_vel = self.config.max_torque, self.config.max_velocity
-            torque = _maybe_clamp(torque, -conf_torque, conf_torque, clamp_values, self.config.name, "torque")
-            velocity = _maybe_clamp(velocity, -conf_vel, conf_vel, clamp_values, self.config.name, "velocity")
-            
-            angle_range = self.calibration_state.calibrated_angle_range
-            angle = _maybe_clamp(angle, angle_range.min, angle_range.max, clamp_values, self.config.name, "angle")
-        else:
-            torque = _maybe_clamp(torque, torque_min, torque_max, clamp_values, self.config.name, "torque")
-            angle = _maybe_clamp(angle, _ANGLE_MIN, _ANGLE_MAX, clamp_values, self.config.name, "angle")
-            velocity = _maybe_clamp(velocity, vel_min, vel_max, clamp_values, self.config.name, "velocity")
-        
-        d = self.config.direction
-        angle = d * (angle + self.calibration_state.homing_offset)
-
-        # It was faster to build into a single int and then convert to bytes than to build the bytes directly.
-        t_map = int((torque * d - torque_min) * torque_dist_div)
-        data = (int((angle - _ANGLE_MIN) * _ANGLE_DIST_DIV) << 48 | \
-            int((velocity * d - vel_min) * vel_dist_div) << 32 | \
-            int((kp - kp_min) * kp_dist_div) << 16 | \
-            int((kd - kd_min) * kd_dist_div)).to_bytes(8, "big")
-        can_id = (RobstrideMotorMsg.OperationControl.value << 24) | ((t_map >> 8) << 16) | ((t_map & 0xFF) << 8) | self.config.id
-        self.comms.cansend(self.config.endpoint, True, can_id, data, self.uid)
+        payload = RobOperationControlPayload._STRUCT.pack(
+            self.id, self.config.endpoint, torque, angle, velocity, kp, kd, clamp
+        )
+        self._send(TeensyCommandOpcode.CMD_ROB_OPERATION_CONTROL, payload, False)
     
-    def _probe_endpoint(self, endpoint: str, timeout: float = 0.05) -> bool:
+    def _probe_endpoint(self, endpoint: int, timeout: float = 0.05) -> bool:
         """Probe the endpoint to see if it is a Robstride motor."""
         old_timeout, old_send_attempts = self.config.message_block_timeout, self.config.message_send_attempts
 
         # Temporarily use a smaller timeout/send attempts for probing
         try:
-            object.__setattr__(self.config, "message_block_timeout", 0.01)
-            object.__setattr__(self.config, "message_send_attempts", 1)
+            object.__setattr__(self.config, "message_block_timeout", 0.05)
+            object.__setattr__(self.config, "message_send_attempts", 2)
             self.config.set_endpoint(endpoint)
             
-            def _found():
+            def _found() -> bool:
                 with suppress(TimeoutError):
-                    self.read_param(self.PARAM_SET.run_mode, block=True)
+                    self.read_param(ROB_PARAMS.RUN_MODE, block=True)
                     return True
                 return False
                     
@@ -524,13 +689,13 @@ class RobstrideMotor(Motor[RobstrideMotorConfig, RobstrideParamSet, RobstridePar
     
     def await_param(
         self,
-        param: RobstrideParam[TRobParamVal],
-        value: TRobParamVal,
+        param: RobParam[TNum],
+        value: NumericType,
         abs_tol: float,
         check_errors: bool = False,
         torque_limit: Optional[float] = None,
         timeout: float = 1.0,
-    ) -> TRobParamVal:
+    ) -> TNum:
         """Await a parameter to reach a value within a tolerance. Returns the final value once reached.
         
         Args:
@@ -543,52 +708,34 @@ class RobstrideMotor(Motor[RobstrideMotorConfig, RobstrideParamSet, RobstridePar
                 an error will be raised.
             timeout: The timeout in seconds to wait for the parameter to reach the value.
         """
-        def _f():
-            if check_errors or torque_limit is not None:
-                self.trigger_feedback_frame(block=True)
-            self.read_param(param, block=True)
+        def _f() -> Optional[TNum]:
+            # A feedback param read already requests one frame. A second request here can consume that
+            # frame before the wait starts, and a late frame then raises out of the position timeout.
+            if (check_errors or torque_limit is not None) and param.pcode not in ROB_FEEDBACK_PARAMS_PCODES:
+                self.trigger_feedback_frame(block=False)
+            try:
+                self.read_param(param, block=True)
+            except TimeoutError:
+                return None
 
             if check_errors:
-                errors = self.get_param(self.PARAM_SET.errors)
+                errors = self.telemetry[ROB_PARAMS.FB_ERRORS, -1]
                 if errors != 0:
+                    errs_list = [error.name for error in RobMotorError if errors & (1 << error.value)]
                     raise ValueError(f"[{self.config.name}] Errors occurred during wait for parameter "
-                                     f"{param.name}. Errors: {RobstrideMotorError.packed_int_to_errors(errors)}")
+                                     f"{param.param_name}. Errors: {errs_list}")
             if torque_limit is not None:
-                torque = self.get_param(self.PARAM_SET.torque)
+                torque = self.telemetry[ROB_PARAMS.FB_TORQUE, -1]
                 if abs(torque) > torque_limit:
                     raise ValueError(f"[{self.config.name}] Torque limit exceeded during wait for parameter "
-                                     f"{param.name}. Torque: {torque}")
+                                     f"{param.param_name}. Torque: {torque}")
             
-            param_val = self.get_param(param)
+            param_val = self.telemetry[param, -1]
             
-            if abs(param_val - value) < abs_tol:
+            if abs(float(param_val) - float(value)) < abs_tol:
                 return param_val
+            return None
         
-        msg = f"[{self.config.name}] Failed to reach parameter `{param.name}` = {value} within tolerance " \
-              f"{abs_tol}. Last value: {self.get_param(param)}"
+        msg = f"[{self.config.name}] Failed to reach parameter `{param.param_name}` = {value} within tolerance " \
+              f"{abs_tol}. Last value: {self.telemetry.get_latest_value(param)}"
         return exponential_timeout(timeout, await_nonnull=_f, start_delay=0.01, msg=msg)
-
-
-# Values are pre-computed here for doing operation control command mapping. Makes it noticeably faster.
-_TORQUE_MAP = {
-    k.value: (65535.0 / (v[1] - v[0]), v[1], v[0]) for k, v in RobstrideFeedbackMessageBounds.TORQUE_MAP.items()
-}
-_VELOCITY_MAP = {
-    k.value: (65535.0 / (v[1] - v[0]), v[1], v[0]) for k, v in RobstrideFeedbackMessageBounds.VELOCITY_MAP.items()
-}
-_KP_MAP = {k.value: (65535.0 / (v[1] - v[0]), v[1], v[0]) for k, v in RobstrideOperationCommand.KP_BOUNDS_MAP.items()}
-_KD_MAP = {k.value: (65535.0 / (v[1] - v[0]), v[1], v[0]) for k, v in RobstrideOperationCommand.KD_BOUNDS_MAP.items()}
-_ANGLE_DIST_DIV = (65535.0 / (8 * math.pi))
-_ANGLE_MAX = 4 * math.pi
-_ANGLE_MIN = -4 * math.pi
-
-
-def _maybe_clamp(
-    value: float, min_val: float, max_val: float, clamp_values: bool, motor_name: str, val_name: str
-) -> float:
-    """If `clamp_values` is True, clamp the value to the range. Otherwise, raise an error if value is out of range."""
-    if not min_val <= value <= max_val:
-        if not clamp_values:
-            raise ValueError(f"[{motor_name}] \"{val_name}\" value `{value}` out of range: {min_val} to {max_val}")
-        value = max(min_val, min(value, max_val))
-    return value

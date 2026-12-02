@@ -1,6 +1,0 @@
-# run_mode: 0=Operation  1=Position  2=Velocity  3=Current
-int32 run_mode
-bool block
----
-bool success
-string message

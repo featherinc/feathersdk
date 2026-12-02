@@ -3,12 +3,13 @@ import psutil
 import signal
 from filelock import FileLock, Timeout as _FLTimeoutError
 import time
-from feathersdk.utils import timediff, currtime, get_lock_file_path, get_pid_file_path, transform_error, Path, suppress
+from feathersdk.utils import timediff, currtime, get_lock_file_path, get_pid_file_path, Path, suppress
+from feathersdk.utils.feathertypes import Tuple
 from feathersdk.logging import info, debug, warning
-from feathersdk.utils.featherthreads import register_reset_system_function
+from feathersdk.utils.system import register_reset_system_function
 
 
-_FILE_LOCK_MODE = 0o666 
+_FILE_LOCK_MODE = 0o666
 """File mode for file lock. Need to explicitly set global r/w in case we're running as root, and non-root is checking"""
 
 __LOCK_ACQUIRED = False
@@ -25,7 +26,7 @@ class InstanceLockError(Exception):
     pass
 
 
-def _get_lock_and_pid_paths() -> tuple[Path, Path]:
+def _get_lock_and_pid_paths() -> Tuple[Path, Path]:
     """Get the lock and pid paths, makes directories as needed"""
     lock_path, pid_path = get_lock_file_path(), get_pid_file_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -211,8 +212,10 @@ def _parse_pid_from_pid_file() -> int:
     """Get the PID of the running robot instance. Assumes file exists and we have the file lock"""
     with open(get_pid_file_path(), 'r') as f:
         file_str = f.read()
-    with transform_error(ValueError, InstanceLockError, f"Failed to parse PID from PID file: {get_pid_file_path()}"):
+    try:
         return int(file_str.strip())
+    except ValueError as exc:
+        raise InstanceLockError(f"Failed to parse PID from PID file: {get_pid_file_path()}") from exc
 
 
 def check_still_own_lock() -> bool:

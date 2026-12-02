@@ -1,5 +1,0 @@
-bool block
-bool clear_faults
----
-bool success
-string message

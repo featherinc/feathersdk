@@ -1,12 +1,8 @@
 import time
-from .feathertypes import *
+from .feathertypes import R, Optional, Callable, P, Tuple
 
 
-FeatherTime = float
-"""Type hint for storing time in seconds."""
-
-
-def currtime() -> FeatherTime:
+def currtime() -> float:
     """Get the current time in seconds. Guaranteed to be monotonic.
 
     Currently (pun intended), this returns time.monotonic(), which returns time since computer power-on on linux from
@@ -20,22 +16,22 @@ def currtime_ns() -> int:
     return time.monotonic_ns()
 
 
-def timediff(start_time: FeatherTime) -> FeatherTime:
+def timediff(start_time: float) -> float:
     """Get the time difference in seconds between the current time and the given start time."""
     return currtime() - start_time
 
 
 def exponential_timeout(
-    timeout: float, 
+    timeout: float,
     await_nonnull: Optional[Callable[P, Optional[R]]] = None,
     await_true: Optional[Callable[P, R]] = None,
     await_false: Optional[Callable[P, R]] = None,
-    args: P.args = (),
-    kwargs: P.kwargs = {},
     start_delay: float = 1e-4,  # 100 microseconds
     max_delay: float = 1e-2,  # 10 milliseconds
     mult: float = 1.5,
     msg: Optional[str] = None,
+    *args: P.args,
+    **kwargs: P.kwargs,
 ) -> R:
     """Perform an exponential timeout.
 
@@ -52,30 +48,34 @@ def exponential_timeout(
         await_nonnull: Should return a non-None value once complete.
         await_true: Should return a truthy value once complete, gotten by calling `bool()` on the result.
         await_false: Should return a falsy value once complete, gotten by calling `bool()` on the result.
-        args: Arguments to pass to the function.
-        kwargs: Keyword arguments to pass to the function.
         start_delay: The starting delay in seconds.
         max_delay: The maximum delay in seconds.
         mult: Delay is multiplied by this factor after each iteration. (but not allowed to exceed max_delay)
         msg: Message to add to error if a timeout occurs.
+        args: Arguments to pass to the function.
+        kwargs: Keyword arguments to pass to the function.
     
     Raises:
         TimeoutError: If the function does not return a value that causes the loop to exit before timeout is reached.
     """
-    funcs = [f for f in [await_nonnull, await_true, await_false] if f is not None]
-    if len(funcs) != 1:
+    chosen = [f for f in (await_nonnull, await_true, await_false) if f is not None]
+    if len(chosen) != 1:
         raise ValueError("Must pass exactly one `await_*` function")
     
     init_time, delay = currtime(), start_delay
     while True:
-        result = funcs[0](*args, **kwargs)
-
-        if await_nonnull is not None and result is not None:
-            return result
-        elif await_true is not None and result:
-            return result
-        elif await_false is not None and not result:
-            return result
+        if await_nonnull is not None:
+            result = await_nonnull(*args, **kwargs)
+            if result is not None:
+                return result
+        elif await_true is not None:
+            result = await_true(*args, **kwargs)
+            if result:
+                return result
+        elif await_false is not None:
+            result = await_false(*args, **kwargs)
+            if not result:
+                return result
         
         time.sleep(delay)
 
@@ -117,7 +117,7 @@ MATCHING_TIME_MULT: float = 1.5
 MATCHING_TIME_MAX_DELAY_SECONDS: float = ms2s(100)  # If we reach this much time, assume we're in an infinite loop.
 
 
-def get_matching_wall_currtime_times() -> Tuple[FeatherTime, float, float]:
+def get_matching_wall_currtime_times() -> Tuple[float, float, float]:
     """Returns a tuple of (currtime seconds, wall clock time seconds, time accuracy seconds).
        
     Wall clock time is the system time since unix epoch factoring in time zones and whatnot (coming from `time.time()`).
@@ -136,7 +136,7 @@ def get_matching_wall_currtime_times() -> Tuple[FeatherTime, float, float]:
     again for `MATCHING_TIME_ATTEMPTS` times. This process repeats until we either get a valid time accuracy.
 
     Returns:
-        tuple[FeatherTime, float, float]: A tuple of (currtime seconds, wall clock time seconds, 
+        Tuple[float, float, float]: A tuple of (currtime seconds, wall clock time seconds, 
             time accuracy seconds).
     """
     acc_bounds = MATCHING_TIME_START_SECONDS
@@ -153,7 +153,3 @@ def get_matching_wall_currtime_times() -> Tuple[FeatherTime, float, float]:
         acc_bounds *= MATCHING_TIME_MULT
 
     raise TimeoutError(f"Failed to get matching wall currtime times")
-
-
-__checksum__ = [_NS_IN_S, _US_IN_S, _MS_IN_S, MATCHING_TIME_START_SECONDS, MATCHING_TIME_ATTEMPTS, MATCHING_TIME_MULT, 
-                MATCHING_TIME_MAX_DELAY_SECONDS]

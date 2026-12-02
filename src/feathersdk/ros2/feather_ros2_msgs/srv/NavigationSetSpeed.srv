@@ -1,5 +1,0 @@
-# motor_velocity: drive motor velocity in rad/s, keeps current wheel angle
-float64 motor_velocity
----
-bool success
-string message

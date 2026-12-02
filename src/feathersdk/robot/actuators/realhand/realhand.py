@@ -1,277 +1,319 @@
-"""RealHand O6 dexterous hand driver for FeatherSDK.
+"""RealHand hand.
 
-Protocol (reverse-engineered from ``RealHand/core/can/real_hand_o6_can.py``):
+Finger order is ``[thumb_flexion, thumb_abduction, index, middle, ring, pinky]``. Each finger is one byte,
+``0`` fully closed and ``255`` fully open. A parameter value packs those six bytes big-endian into the low
+48 bits of an int, with thumb flexion as the highest byte.
 
-* Standard (11-bit) CAN frames.
-* Arbitration id is the hand id: ``0x27`` for the right hand, ``0x28`` for the left.
-* ``data[0]`` is the "frame property" (the command/register), ``data[1:]`` is the
-  payload. Sending a frame property with an empty payload is a *query*; the hand
-  replies with a frame whose ``data[0]`` echoes the frame property.
-
-Frame properties used here:
-
-============  =========================================  ====================
-Property      Meaning                                    Direction
-============  =========================================  ====================
-``0x01``      joint positions (6 x 0-255)                set / query
-``0x02``      torque limits (6 x 0-255)                  set / query
-``0x05``      speeds (6 x 0-255)                         set / query
-``0x20``      normal pressure                            query
-``0x21``      tangential pressure                        query
-``0x22``      tangential pressure direction              query
-``0x23``      proximity / approach induction             query
-``0x33``      motor temperatures                         query
-``0x35``      motor fault codes                          query
-``0x36``      motor currents                             query
-``0x64``      firmware/embedded version (alt ``0xC2``)   query
-============  =========================================  ====================
-
-Joint order (per RealHand docs) is::
-
-    [thumb_flexion, thumb_abduction, index, middle, ring, pinky]
-
-All joint/speed/torque values are 0-255 where, for positions, ``255`` is fully
-open and ``0`` is fully closed.
+The hand's CAN id is ``config.id``, which is also the Teensy actuator slot.
 """
 
-import numpy as np
-from feathersdk.robot.actuators.motor import Motor, MotorConfig
-from feathersdk.configs import PyDField, testdef
-from feathersdk.utils import UniqueEnum, FrozenEnumKeyedDict, currtime, exponential_timeout, suppress
-from feathersdk.utils.feathertypes import TYPE_CHECKING, Optional, Union, Iterable
-from feathersdk.telemetry import TelemetryParameter, TelemetryParameterSet
-from feathersdk.comms import CanSocketResult
+import time
+from contextlib import suppress
+
+from feathersdk.configs import PyDField, pyd_model_validator
+from feathersdk.quill_defs.python_qdefs.realhand_qdef import (
+    REALHAND_FINGER_COUNT, REALHAND_PARAMS, RealHandMotorInitPayload, RealHandParam, RealHandReadParamPayload,
+    RealHandWriteParamPayload, _RealHandParameters, RealHandVersion
+)
+from feathersdk.quill_defs.python_qdefs.teensy_commands_qdef import MAX_NUM_ACTUATORS, TeensyCommandOpcode
+from feathersdk.robot.actuators.actuator import Actuator, ActuatorConfig
+from feathersdk.utils import assert_in_range, exponential_timeout
+from feathersdk.utils.feathertypes import (
+    TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Self, TNum, Tuple, Union, UniqueEnum, ensure,
+)
 
 
 if TYPE_CHECKING:
-    from feathersdk.robot.actuator_systems.actuator_system import ActuatorSystem, TActuatorSystemConfig
-    from feathersdk.robot.message_router import MessageRouter
+    from feathersdk.robot.actuator_systems.actuator_system import ActuatorSystem, ActuatorSystemConfig
 
 
-class RealHandVersion(UniqueEnum):
-    O6 = 6
+NUM_FINGERS = REALHAND_FINGER_COUNT
+"""Fingers in one RealHand frame."""
+
+FINGER_NAMES = ("thumb_flexion", "thumb_abduction", "index", "middle", "ring", "pinky")
+"""Finger names, in the same order as a packed RealHand frame."""
 
 
-class RealHandParam(TelemetryParameter[int]):
-    id: int = PyDField(ge=0x01, le=0xFF)
-    """Parameter ID."""
-    default: FrozenEnumKeyedDict[RealHandVersion, int]
-    """The default value for the parameter."""
+class RealHandOnAbortAction(UniqueEnum):
+    """What a RealHand does when the robot aborts."""
+    OPEN = "open"
+    """Open every finger."""
+    CLOSE = "close"
+    """Close every finger."""
+    FREEZE = "freeze"
+    """Leave the fingers where they are."""
+
+_MSG_SPAM_DELAY_S = 0.010
+"""Pause between back-to-back hand commands so the bus is not flooded."""
 
 
-def _vdef(value: int) -> FrozenEnumKeyedDict[RealHandVersion, int]:
-    return FrozenEnumKeyedDict(RealHandVersion, {RealHandVersion.O6: value})
+def pack_fingers(values: Iterable[int]) -> int:
+    """Pack six finger bytes into the integer the hand telemetry stores.
 
-
-class RealHandParamSet(TelemetryParameterSet[RealHandParam, int]):
-    """Collection of all RealHand parameters. Each value is 8-bytes storing the 6 values (1 per finger) as single bytes
-       in the lower 6-bytes of the value."""
-    position: RealHandParam = RealHandParam(mode="rw", dtype=np.uint64, id=0x01, default=_vdef(0))
-    """Joint positions."""
-    torque_limit: RealHandParam = RealHandParam(mode="rw", dtype=np.uint64, id=0x02, default=_vdef(100))
-    """Torque limits."""
-    speed: RealHandParam = RealHandParam(mode="rw", dtype=np.uint64, id=0x05, default=_vdef(255))
-    """Finger speeds."""
-    normal_force: RealHandParam = RealHandParam(mode="r", dtype=np.uint64, id=0x20, default=_vdef(0))
-    """Normal force."""
-    tangential_force: RealHandParam = RealHandParam(mode="r", dtype=np.uint64, id=0x21, default=_vdef(0))
-    """Tangential force."""
-    tangential_dir: RealHandParam = RealHandParam(mode="r", dtype=np.uint64, id=0x22, default=_vdef(0))
-    """Tangential force direction."""
-    approach: RealHandParam = RealHandParam(mode="r", dtype=np.uint64, id=0x23, default=_vdef(0))
-    """Approach."""
-    temperature: RealHandParam = RealHandParam(mode="r", dtype=np.uint64, id=0x33, default=_vdef(0))
-    """Motor temperatures."""
-    errors: RealHandParam = RealHandParam(mode="r", dtype=np.uint64, id=0x35, default=_vdef(0))
-    """Motor error codes."""
-    current: RealHandParam = RealHandParam(mode="r", dtype=np.uint64, id=0x36, default=_vdef(0))
-    """Motor currents."""
-    version: RealHandParam = RealHandParam(mode="r", dtype=np.uint64, id=0x64, default=_vdef(0))
-    """Firmware version."""
-
-    def get_param_from_id(self, id: int) -> RealHandParam:
-        """Get the parameter from the given ID."""
-        if not hasattr(self, "_id_to_param"):
-            object.__setattr__(self, "_id_to_param", {p.id: p for p in self})
-        if id not in self._id_to_param:
-            raise ValueError(f"Unknown RealHand parameter ID: {id}")
-        return self._id_to_param[id]
-    
-
-class RealHandConfig(MotorConfig):
-    """Configuration for a RealHand O6 hand."""
-    requires_calibration: bool = False
-    """RealHands do not require calibration."""
-    version: RealHandVersion = PyDField(**testdef(RealHandVersion.O6))
-    """The version of the hand."""
-    default_speed: int = PyDField(ge=0, le=255, default=150)
-    """The default speed of the hand."""
-    default_torque: int = PyDField(ge=0, le=255, default=180)
-    """The default torque of the hand."""
-    message_block_timeout: float = PyDField(gt=0.0, le=10.0, default=0.3)
-    """The timeout in seconds to wait for a message to be sent to the motor when blocking."""
-    message_send_attempts: int = PyDField(gt=0, default=2)
-    """The number of attempts to send a message to the motor when awaiting a response."""
-
-
-_ZB6 = bytes([0] * 6)
-
-
-class RealHand(Motor[RealHandConfig, RealHandParamSet, RealHandParam, int]):
-    """A single RealHand hand.
-    
-    All values are integers in range 0-255. 255 is 'max' value, and is 'fully open' for positions.
-
-    Finger order: [thumb, thumb_abduction, index, middle, ring, pinky]
+    Args:
+        values: Six integers in ``0..255``, in finger order.
     """
+    fingers = list(values)
+    if len(fingers) != NUM_FINGERS:
+        raise ValueError(f"expected {NUM_FINGERS} finger values, got {len(fingers)}")
+    packed = 0
+    for finger in fingers:
+        if finger < 0 or finger > 255:
+            raise ValueError(f"finger values must be in range 0-255, got {fingers}")
+        packed = (packed << 8) | int(finger)
+    return packed
 
-    PARAM_SET: RealHandParamSet = RealHandParamSet()
-    """The parameter set for the hand."""
 
-    def __init__(self, config: RealHandConfig, system: Optional['ActuatorSystem[TActuatorSystemConfig]']):
+def unpack_fingers(value: int) -> List[int]:
+    """Split a packed finger value into six bytes, thumb flexion first."""
+    return [(value >> (8 * (NUM_FINGERS - 1 - index))) & 0xFF for index in range(NUM_FINGERS)]
+
+
+def _as_fingers(value: Union[int, Iterable[int]]) -> List[int]:
+    """A scalar applies to every finger. A sequence must already hold six values."""
+    if isinstance(value, int):
+        return [value] * NUM_FINGERS
+    return list(value)
+
+
+def _pct_to_byte(pct: float) -> int:
+    """0% closed maps to 0. 100% open maps to 255."""
+    assert_in_range(pct, (0.0, 100.0), obj_name="open percent")
+    return int(round(pct / 100.0 * 255))
+
+
+class RealHandConfig(ActuatorConfig):
+    """Configuration for a RealHand."""
+    requires_calibration: bool = False
+    """The hand calibrates itself when it powers on."""
+    version: RealHandVersion = PyDField(default=RealHandVersion.O6)
+    """The hand generation."""
+    on_abort_action: RealHandOnAbortAction = PyDField(default=RealHandOnAbortAction.FREEZE)
+    """What the hand does when the robot aborts."""
+    default_speed: int = PyDField(ge=0, le=255, default=150)
+    """Speed written to every finger once the hand is found."""
+    default_torque: int = PyDField(ge=0, le=255, default=180)
+    """Torque limit written to every finger once the hand is found."""
+    teensy_telemetry_max_size: int = PyDField(gt=0, le=0xFFFF, default=300)
+    """Cap sent to the Teensy for each parameter ring. The allocated depth may be smaller."""
+    message_block_timeout: float = PyDField(gt=0.0, le=10.0, default=0.3)
+    """Seconds to wait for a hand reply when a call blocks."""
+    message_send_attempts: int = PyDField(gt=0, default=2)
+    """How many times to send a blocking read or write before giving up."""
+
+    @pyd_model_validator(mode="after")
+    def validate_hand_id(self) -> Self:
+        """``id`` is the CAN arbitration id, so it has to fit in the Teensy actuator table."""
+        assert_in_range(self.id, (0x01, MAX_NUM_ACTUATORS - 1), obj_name="id")
+        return self
+
+
+class RealHand(Actuator[RealHandConfig, _RealHandParameters]):
+    """One RealHand. The hand is powered whenever the bus is, so enable and disable are no-ops."""
+
+    PARAMS = REALHAND_PARAMS
+    """Telemetry and read/write parameters for a RealHand."""
+
+    def __init__(
+        self, config: RealHandConfig, system: "ActuatorSystem[ActuatorSystemConfig, RealHand]"
+    ) -> None:
         super().__init__(config, system)
-    
-    def enable(self) -> None:
-        """Does nothing, hand is always enabled"""
-        pass
-    
-    def disable(self) -> None:
-        """Does nothing, hand is always enabled"""
-        pass
+        payload = RealHandMotorInitPayload._STRUCT.pack(
+            self.id, False, 0, *self.telemetry.telem_inds, self.config.teensy_telemetry_max_size,
+        )
+        self.comms.send_teensy_message(
+            TeensyCommandOpcode.CMD_REALHAND_INITIALIZE_MOTOR, payload, block=True, timeout=1
+        )
 
-    def _calibrate(self, allow_load: bool = False, only_load: bool = False, home: bool = True) -> None:
-        """Does nothing, hand always calibrates on powerup"""
-        pass
-    
-    def _probe_endpoint(self, endpoint: str, timeout: float = 0.05) -> bool:
-        """Probes the endpoint for the hand. Returns True if the hand was found on the endpoint, False otherwise."""
-        old_timeout, old_send_attempts = self.config.message_block_timeout, self.config.message_send_attempts
+    def enable(self, **kwargs: Any) -> None:
+        """The hand has no enable command."""
 
-        # Temporarily use a smaller timeout/send attempts for probing
+    def disable(self, **kwargs: Any) -> None:
+        """The hand has no disable command."""
+
+    def _calibrate(
+        self, load_calibration: Optional[bool] = None, only_load: bool = False, home: bool = True
+    ) -> None:
+        """The hand calibrates itself on power-up. There is no host calibration sequence.
+
+        Args:
+            load_calibration: Kept for the actuator interface. The hand has no calibration file.
+            only_load: Rejected unless loading is allowed, matching the other actuators.
+            home: Unused. The hand homes itself.
+        """
+        load_calibration = self.config.load_calibration if load_calibration is None else load_calibration
+        if only_load and not load_calibration:
+            raise ValueError(f"[{self.config.name}] Cannot only load calibration state without allowing load")
+
+    def _probe_endpoint(self, endpoint: int, timeout: float = 0.05) -> bool:
+        """True when a position query on this CAN bus gets a reply."""
+        old_timeout = self.config.message_block_timeout
+        old_attempts = self.config.message_send_attempts
         try:
-            object.__setattr__(self.config, "message_block_timeout", 0.01)
+            object.__setattr__(self.config, "message_block_timeout", 0.02)
             object.__setattr__(self.config, "message_send_attempts", 1)
             self.config.set_endpoint(endpoint)
-            
-            def _found():
+
+            def _found() -> bool:
                 with suppress(TimeoutError):
-                    self.read_param(self.PARAM_SET.position, block=True)
+                    self.read_param(REALHAND_PARAMS.POSITION, block=True)
                     return True
                 return False
-            
+
             with suppress(TimeoutError):
                 exponential_timeout(timeout, await_true=_found)
                 return True
-            
+
             self.config.clear_endpoint()
             return False
         finally:
             object.__setattr__(self.config, "message_block_timeout", old_timeout)
-            object.__setattr__(self.config, "message_send_attempts", old_send_attempts)
-    
+            object.__setattr__(self.config, "message_send_attempts", old_attempts)
+
     def _on_endpoint_found(self) -> None:
-        """Called when the hand is found on an endpoint."""
-        self.set_speed(self.config.default_speed)
-        self.set_torque(self.config.default_torque)
+        """Apply the configured speed and torque, then read every parameter this hand version answers.
 
-        for param in [self.PARAM_SET.position, self.PARAM_SET.torque_limit, self.PARAM_SET.speed]:
-            self.read_param(param, block=True)
-    
-    def _send_await(self, param: RealHandParam, data: Optional[bytes] = None, block: bool = False) -> Optional[int]:
-        """Send a message to the motor and possibly await a response for a telemetry parameter.
-        
-        Args:
-            param: The parameter to send the message for.
-            data: The data to send in the message. Must be 6 bytes long, one byte per finger.
-            block: If True, block until the response is received and return it.
+        Reads are sent without waiting. Commands are spaced, then we wait until each read has landed in telemetry.
         """
-        if data is not None and len(data) != 6:
-            raise ValueError(f"data must have 6 values, got {len(data)}")
-        data = bytes([param.id]) if data is None else (bytes([param.id]) + data)
+        self.set_speed(self.config.default_speed, block=False)
+        time.sleep(_MSG_SPAM_DELAY_S)
+        self.set_torque(self.config.default_torque, block=False)
+        time.sleep(_MSG_SPAM_DELAY_S)
 
-        if not block:
-            self.comms.cansend(self.config.endpoint, extended=False, can_id=self.config.id, data=data)
-            return None
-        
-        start_time = self.telemetry.get_latest_timestamp(param, default=currtime() * 1_000_000_000)
-        
-        def _f():
-            if self.telemetry.get_latest_timestamp(param, default=start_time) > start_time:
-                return self.telemetry.get_latest_value(param)
-            return None
-        
-        timeout = self.config.message_block_timeout
-        attempts = self.config.message_send_attempts
-        return self.comms.cansend_await(
-            self.config.endpoint, False, self.config.id, data, self.uid, _f, timeout=timeout, attempts=attempts
-        )
-    
-    def read_param(self, param: RealHandParam, block: bool = False) -> Optional[int]:
-        """Read a parameter from the hand."""
+        version = int(self.config.version)
+        readable = [param for param in REALHAND_PARAMS if param.readable and param.available_on[version]]
+        started = [self.telemetry.get_latest_timestamp(param, default=0.0) for param in readable]
+        for param in readable:
+            self.read_param(param, block=False)
+            time.sleep(_MSG_SPAM_DELAY_S)
+
+        def _pending() -> List[str]:
+            pending = []
+            for param, start in zip(readable, started):
+                if self.telemetry.get_latest_timestamp(param, default=start) <= start:
+                    name = param.param_name
+                    pending.append(name.decode() if isinstance(name, bytes) else str(name))
+            return pending
+
+        try:
+            exponential_timeout(2.0, await_true=lambda: not _pending(), start_delay=0.005, max_delay=0.01)
+        except TimeoutError:
+            raise TimeoutError(f"[{self.config.name}] Failed to read: {', '.join(_pending())}") from None
+
+    def read_param(self, param: RealHandParam[TNum], block: bool = False) -> Optional[TNum]:
+        """Query a parameter. A blocking call returns the packed reply.
+
+        Args:
+            param: The parameter to query.
+            block: Wait for the hand's reply and return it.
+        """
         if not param.readable:
-            raise ValueError(f"Parameter {param.name} is not readable")
-        return self._send_await(param, None, block=block)
+            raise ValueError(f"Parameter {param.param_name!r} is not readable")
+        if not param.available_on[int(self.config.version)]:
+            raise ValueError(f"Parameter {param.param_name!r} is not available on this hand version")
 
-    def write_param_all(self, param: RealHandParam, values: Iterable[int], block: bool = False) -> None:
-        """Write a parameter to the hand for all fingers."""
+        payload = RealHandReadParamPayload._STRUCT.pack(self.id, self.config.endpoint, param.pcode)
+        if not block:
+            self.comms.send_teensy_message(TeensyCommandOpcode.CMD_REALHAND_READ_PARAM, payload)
+            return None
+
+        start = self.telemetry.get_latest_timestamp(param, default=0.0)
+
+        def _done() -> bool:
+            return self.telemetry.get_latest_timestamp(param, default=start) > start
+
+        for _attempt in range(self.config.message_send_attempts):
+            self.comms.send_teensy_message(TeensyCommandOpcode.CMD_REALHAND_READ_PARAM, payload)
+            try:
+                exponential_timeout(self.config.message_block_timeout, await_true=_done, start_delay=0.001)
+                return self.telemetry[param, -1]
+            except TimeoutError:
+                continue
+        raise TimeoutError(
+            f"[{self.config.name}] Failed to read {param.param_name!r} after {self.config.message_send_attempts} attempts"
+        )
+
+    def read_param_await(self, param: RealHandParam[TNum]) -> TNum:
+        """Query a parameter and return the packed reply."""
+        return ensure(self.read_param(param, block=True))
+
+    def write_param(self, param: RealHandParam[int], values: Iterable[int], block: bool = False) -> None:
+        """Write six finger bytes. A blocking call waits until the hand echoes the parameter.
+
+        Args:
+            param: The parameter to write.
+            values: Six integers in ``0..255``, in finger order.
+            block: Wait for the echoed value to land in telemetry.
+        """
         if not param.writable:
-            raise ValueError(f"Parameter {param.name} is not writable")
-        if len(values) != 6:
-            raise ValueError(f"values must have 6 values, got {len(values)}")
-        if any(v < 0 or v > 255 for v in values):
-            raise ValueError(f"values must be in range 0-255, got {values}")
-        return self._send_await(param, bytes(values), block=block)
-    
-    def set_speed(self, speed: Union[int, Iterable[int]], block: bool = False) -> None:
-        """Set the speed for all fingers.
-        
-        Args:
-            speed: The speed to set for all fingers. Can be a scalar (applied to all) or a list of 6 values.
-            block: If True, block until the response is received and we've checked the value was successfully written.
-        """
-        speeds = [speed] * 6 if isinstance(speed, int) else list(speed)
-        if len(speeds) != 6:
-            raise ValueError(f"speeds must have 6 values, got {len(speeds)}")
-        self.write_param_all(self.PARAM_SET.speed, speeds, block=block)
-    
-    def set_torque(self, torque: Union[int, Iterable[int]], block: bool = False) -> None:
-        """Set the torque for all fingers.
-        
-        Args:
-            torque: The torque to set for all fingers. Can be a scalar (applied to all) or a list of 6 values.
-            block: If True, block until the response is received and we've checked the value was successfully written.
-        """
-        torques = [torque] * 6 if isinstance(torque, int) else list(torque)
-        if len(torques) != 6:
-            raise ValueError(f"torques must have 6 values, got {len(torques)}")
-        self.write_param_all(self.PARAM_SET.torque_limit, torques, block=block)
-    
+            raise ValueError(f"Parameter {param.param_name!r} is not writable")
+        payload = RealHandWriteParamPayload._STRUCT.pack(
+            self.id, self.config.endpoint, param.pcode, pack_fingers(values),
+        )
+        if not block:
+            self.comms.send_teensy_message(TeensyCommandOpcode.CMD_REALHAND_WRITE_PARAM, payload)
+            return
+
+        start = self.telemetry.get_latest_timestamp(param, default=0.0)
+
+        def _done() -> bool:
+            return self.telemetry.get_latest_timestamp(param, default=start) > start
+
+        for _attempt in range(self.config.message_send_attempts):
+            self.comms.send_teensy_message(
+                TeensyCommandOpcode.CMD_REALHAND_WRITE_PARAM, payload,
+                block=True, timeout=self.config.message_block_timeout,
+            )
+            try:
+                exponential_timeout(self.config.message_block_timeout, await_true=_done, start_delay=0.001)
+                return
+            except TimeoutError:
+                continue
+        raise TimeoutError(
+            f"[{self.config.name}] Failed to write {param.param_name!r} after {self.config.message_send_attempts} attempts"
+        )
+
     def set_position(self, position: Union[int, Iterable[int]], block: bool = False) -> None:
-        """Set the position for all fingers.
-        
+        """Set every finger position. A scalar is applied to all six fingers."""
+        self.write_param(REALHAND_PARAMS.POSITION, _as_fingers(position), block=block)
+
+    def set_open_pcts(
+        self, open_pct: Union[float, Tuple[float, float, float, float, float, float]], block: bool = False
+    ) -> None:
+        """Set how open each finger is. 0 is closed, 100 is fully open.
+
+        A single number sets every finger. Six numbers set thumb flexion, thumb abduction, index, middle, ring, then
+        pinky.
+
         Args:
-            position: The position to set for all fingers. Can be a scalar (applied to all) or a list of 6 values.
-            block: If True, block until the response is received and we've checked the value was successfully written.
+            open_pct: One percent, or one percent per finger.
+            block: Wait until the hand echoes the new position.
         """
-        positions = [position] * 6 if isinstance(position, int) else list(position)
-        if len(positions) != 6:
-            raise ValueError(f"positions must have 6 values, got {len(positions)}")
-        self.write_param_all(self.PARAM_SET.position, positions, block=block)
+        if isinstance(open_pct, (int, float)):
+            self.set_position(_pct_to_byte(open_pct), block=block)
+            return
 
+        values = tuple(open_pct)
+        if len(values) != NUM_FINGERS:
+            raise ValueError(f"expected {NUM_FINGERS} finger percents, got {len(values)}")
+        self.set_position([_pct_to_byte(value) for value in values], block=block)
 
-def handle_realhand_motor_message(router: 'MessageRouter', result: CanSocketResult) -> None:
-    """Handle an incoming RealHand motor message."""
-    motor = router.actuators_by_id[result.can_id & 0x7F]
-    if not isinstance(motor, RealHand):
-        return
-    
-    if result.data[:5] == b"ERROR":
-        error_code = int.from_bytes(result.data[5:], "big")
-        raise RealHandError(f"RealHand error: 0x{error_code:06X}")
-    
-    value = int.from_bytes(result.data[1:], "big")
-    motor.telemetry.append(motor.PARAM_SET.get_param_from_id(result.data[0]), value, result.timestamp)
+    def on_abort(self) -> None:
+        """Open, close, or leave the fingers where they are, following ``config.on_abort_action``."""
+        pcts = {RealHandOnAbortAction.OPEN: 100, RealHandOnAbortAction.CLOSE: 0}
+        if self.config.has_endpoint() and self.config.on_abort_action in pcts:
+            self.set_open_pcts(pcts[self.config.on_abort_action], block=True)
 
+    def get_open_pcts(self) -> Dict[str, float]:
+        """Latest open percent per finger. 0 is closed, 100 is fully open. Keys are ``FINGER_NAMES``."""
+        packed = int(self.telemetry.get_latest_value(REALHAND_PARAMS.POSITION))
+        return {name: byte / 255.0 * 100.0 for name, byte in zip(FINGER_NAMES, unpack_fingers(packed))}
 
-class RealHandError(Exception):
-    """Raised when a RealHand error occurs."""
+    def set_speed(self, speed: Union[int, Iterable[int]], block: bool = False) -> None:
+        """Set every finger speed. A scalar is applied to all six fingers."""
+        self.write_param(REALHAND_PARAMS.SPEED, _as_fingers(speed), block=block)
+
+    def set_torque(self, torque: Union[int, Iterable[int]], block: bool = False) -> None:
+        """Set every finger torque limit. A scalar is applied to all six fingers."""
+        self.write_param(REALHAND_PARAMS.TORQUE_LIMIT, _as_fingers(torque), block=block)
+

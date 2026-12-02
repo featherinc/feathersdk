@@ -1,20 +1,30 @@
-from feathersdk.utils.feathertypes import *
-from feathersdk.comms import get_comms_manager, MsgUIDType, CommsManagerType
-from feathersdk.configs import Configurable, PyDFrozenBaseModel, PyDField, testdef
-from feathersdk.utils import get_calibration_state_dir, FeatherThread, transform_error, exponential_timeout
+from feathersdk.configs import Configurable, PyDBaseModel, PyDField, TEST_DEFAULT
+from feathersdk.logging import warning
+from feathersdk.robot.actuators.telemetry import (
+    ObjectTelemetry, TelemetryParam, TTelemetryParameters, TTelemetryParamValue, _TelemetryParameters
+)
+from feathersdk.utils import get_calibration_state_dir, FeatherThread, ensure
+from feathersdk.utils.feathertypes import (
+    Generic, TypeVar, Any, Optional, Union, List, Tuple, TYPE_CHECKING, abstractmethod, Path, ABC, Sequence,
+)
+from feathersdk.utils.time import exponential_timeout, timediff, currtime
 
 
 if TYPE_CHECKING:
     from feathersdk.robot.actuator_systems.actuator_system import ActuatorSystem, TActuatorSystemConfig
+    from feathersdk.robot.robot import FeatherRobot
 
 
-class ActuatorConfig(PyDFrozenBaseModel):
-    """Frozen base class for all actuator configs."""
-    name: str = PyDField(min_length=1, max_length=255, **testdef("test_actuator"))
+_NO_ENDPOINT = 255
+
+
+class ActuatorConfig(PyDBaseModel):
+    """Base class for all actuator configs."""
+    name: str = PyDField(min_length=1, max_length=255, json_schema_extra={TEST_DEFAULT: "test_actuator"})
     """The name of the actuator. Should be unique (ignoring case) within the robot."""
-    id: int = PyDField(**testdef(0))
+    id: int = PyDField(json_schema_extra={TEST_DEFAULT: 0})
     """The ID of the actuator. Should be unique within the robot."""
-    endpoint: str = PyDField(default='', init=False)
+    endpoint: int = PyDField(ge=0, le=_NO_ENDPOINT, default=_NO_ENDPOINT, init=False)
     """The endpoint to use for the communication. Will be set automatically by the manager."""
     shares_endpoint_with: Optional[Union[str, List[str]]] = PyDField(default=None)
     """Name of an actuator or multiple actuators that share the same endpoint with this actuator. If set, we will probe
@@ -22,71 +32,85 @@ class ActuatorConfig(PyDFrozenBaseModel):
        actuator names in this list. If no actuators in this list exist, we probe as normal. Otherwise, the endpoint
        for this actuator must be the same as the first shared actuator found in the list. This is useful for speeding
        up actuator endpoint detection, especially for slow-detecting actuators like the EZMotion motors."""
-    requires_calibration: bool = PyDField(**testdef(False))
+    requires_calibration: bool = PyDField(json_schema_extra={TEST_DEFAULT: False})
     """Whether the actuator requires calibration."""
+    load_calibration: bool = PyDField(default=True)
+    """If True, attempt to load a saved calibration state from file instead of recalibrating. If it can't be loaded,
+       then recalibrate as normal."""
     calibration_timeout: float = PyDField(gt=0, le=120.0, default=10.0)
     """The timeout for the calibration process in seconds."""
+    feedback_delay_threshold: float = PyDField(default=0.1)
+    """The threshold in seconds for feedback delay. If we do not receive an updated value for a parameter within this
+       threshold, we will consider the actuator to have feedback delay."""
+    feedback_delay_warning_interval: float = PyDField(default=10.0)
+    """The interval in seconds between feedback delay warnings. Will only warn once every this interval at most."""
+    urdf_joint_name: str = PyDField(default='')
+    """The name of the joint in the URDF that this actuator corresponds to. Ignored if motor is not in a system that
+       requires URDF joint names."""
+    urdf_link_name: str = PyDField(default='')
+    """The name of an important link this actuator is attached to. Mainly used for wheel geometry extraction."""
     
     def has_endpoint(self) -> bool:
         """Check if the motor has a communication endpoint."""
-        return self.endpoint != ''
+        return self.endpoint != _NO_ENDPOINT
     
-    def set_endpoint(self, endpoint: str) -> None:
+    def set_endpoint(self, endpoint: int) -> None:
         """Set the communication endpoint for the motor."""
         object.__setattr__(self, "endpoint", endpoint)
     
     def clear_endpoint(self) -> None:
         """Clear the communication endpoint for the motor."""
-        object.__setattr__(self, "endpoint", '')
+        object.__setattr__(self, "endpoint", _NO_ENDPOINT)
 
 
 TActuatorConfig = TypeVar("TActuatorConfig", bound=ActuatorConfig)
 """Typevar bound to ActuatorConfig"""
 
 
-class ComplianceModeConfig(PyDFrozenBaseModel):
-    """Frozen base class for all compliance mode configs for actuators that can enter compliance mode."""
-    compliance_mode_torque_threshold: float = PyDField(gt=0, lt=1000, **testdef(0.1))
-    """The torque threshold for compliance mode in Newtons-meters."""
-    compliance_mode_update_dx: float = PyDField(gt=0, lt=1000, **testdef(0.1))
-    """The update change in position for compliance mode. Might have different units depending on the actuator."""
-    compliance_mode_max_velocity: float = PyDField(gt=0, lt=1000, **testdef(0.1))
-    """The maximum velocity for compliance mode. Might have different units depending on the actuator."""
-    compliance_mode_max_acceleration: float = PyDField(gt=0, lt=1000, **testdef(0.1))
-    """The maximum acceleration for compliance mode. Might have different units depending on the actuator."""
+class Actuator(Configurable[TActuatorConfig], ABC, Generic[TActuatorConfig, TTelemetryParameters]):
+    """Base class for all actuators.
+    
+    Hashable by name as all names are required to be unique. Will also be equal to the string name for use as dict key.
+    """
 
+    PARAMS: TTelemetryParameters
+    """The telemetry parameters for the actuator."""
 
-TComplianceModeConfig = TypeVar("TComplianceModeConfig", bound=ComplianceModeConfig)
-"""Typevar bound to ComplianceModeConfig"""
-
-
-class SafeStopPolicy(UniqueEnum):
-    CANNOT_ENTER_SAFE_STOP = -1
-    """Disable safe stop for the actuator system."""
-    DO_NOTHING = 0
-    """Do nothing when encountering a dangerous state."""
-    DISABLE_ACTUATORS = 1
-    """Call disable() on all actuators in the system when encountering a dangerous state."""
-    COMPLIANCE_MODE = 2
-    """Enter compliance mode for all actuators in the system when encountering a dangerous state."""
-
-
-class Actuator(Configurable[TActuatorConfig], ABC, Generic[TActuatorConfig]):
-    """Base class for all actuators."""
-    name: str
-    """The unique name of the actuator."""
-    uid: MsgUIDType
-    """The unique identifier for the actuator. Defaults to the `config.id` of the actuator."""
-    comms: CommsManagerType
-    """The comms manager for the actuator. Handles all low-level communication with the actuator."""
-    system: 'Optional[ActuatorSystem[TActuatorSystemConfig]]'
-    """The actuator system that this actuator belongs to."""
-
-    def __init__(self, config: TActuatorConfig, system: 'Optional[ActuatorSystem[TActuatorSystemConfig]]'):
+    def __init__(self, config: TActuatorConfig, system: 'ActuatorSystem[TActuatorSystemConfig, TActuator]'):
+        super().__init__(config)
+        
         self.name = self.config.name
-        self.uid = MsgUIDType(self.config.id)
-        self.comms = get_comms_manager()
+        """The unique name of the actuator."""
+        self.id = self.config.id
+        """The unique identifier for the actuator."""
         self.system = system
+        """The actuator system that this actuator belongs to."""
+        self.robot: FeatherRobot = ensure(self.system.robot)
+        """The robot that this actuator's system belongs to."""
+        self.comms = ensure(self.robot.comms_manager)
+        """The comms manager for the actuator. Handles all low-level communication with the actuator."""
+        self.telemetry = ObjectTelemetry(self, self.name)
+        """The telemetry manager for the actuator. Handles all telemetry collection and storage."""
+
+        self._last_feedback_delay_warning_time: float = 0.0
+    
+    def __hash__(self) -> int:
+        return hash(self.name)
+    
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, str):
+            return self.name == other
+        raise TypeError(f"Cannot compare Actuator to {type(other)}")
+    
+    def __str__(self) -> str:
+        return f"{type(self).__name__}(name=\"{self.name}\", uid={self.id:02X})"
+    
+    def __repr__(self) -> str:
+        return self.__str__()
+    
+    ####################
+    # Abstract Methods #
+    ####################
     
     @abstractmethod
     def enable(self, **kwargs: Any) -> None:
@@ -99,18 +123,19 @@ class Actuator(Configurable[TActuatorConfig], ABC, Generic[TActuatorConfig]):
         ...
 
     @abstractmethod
-    def _calibrate(self, allow_load: bool = False, only_load: bool = False, home: bool = True) -> None:
+    def _calibrate(self, load_calibration: Optional[bool] = None, only_load: bool = False, home: bool = True) -> None:
         """Calibrate the actuator.
         
         Args:
-            allow_load: If True, allow the actuator to load calibration state from file instead of recalibrating.
-            only_load: If True, only load calibration state from file, do not recalibrate. `allow_load` must be True.
+            load_calibration: If True, load calibration state from file instead of recalibrating. None uses
+                ``config.load_calibration``.
+            only_load: If True, only load calibration state, do not recalibrate. `load_calibration` must be True.
             home: If True, home the actuator after calibration.
         """
         ...
     
     @abstractmethod
-    def _probe_endpoint(self, endpoint: str) -> bool:
+    def _probe_endpoint(self, endpoint: int) -> bool:
         """Should be implemented by subclasses. Probe the endpoint for the actuator. Should return True if the actuator
            was found on the endpoint, False otherwise."""
         ...
@@ -120,49 +145,59 @@ class Actuator(Configurable[TActuatorConfig], ABC, Generic[TActuatorConfig]):
         """Should be implemented by subclasses. Called when the actuator is found on an endpoint."""
         ...
     
-    def _safe_stop_init(self, policy: SafeStopPolicy) -> None:
-        """Should be implemented by subclasses. Do not call directly.
-           Called by the ActuatorSystem to initialize safe stop for the actuator."""
-        if policy == SafeStopPolicy.DO_NOTHING:
-            return
-        elif policy == SafeStopPolicy.DISABLE_ACTUATORS:
-            self.disable()
-        elif policy == SafeStopPolicy.COMPLIANCE_MODE:
-            self._safe_stop_compliance_mode_init()
-    
-    def _safe_stop_step(self, policy: SafeStopPolicy) -> None:
-        """Should be implemented by subclasses. Do not call directly. 
-           Called by the ActuatorSystem to do a single step update while in safe stop."""
-        if policy == SafeStopPolicy.DO_NOTHING:
-            return
-        elif policy == SafeStopPolicy.DISABLE_ACTUATORS:
-            self.disable()
-        elif policy == SafeStopPolicy.COMPLIANCE_MODE:
-            self._safe_stop_compliance_mode_step()
-    
-    def _safe_stop_compliance_mode_init(self) -> None:
-        """Should be implemented by subclasses. Do not call directly.
-           Called by the ActuatorSystem to initialize compliance mode for the actuator."""
-        raise NotImplementedError(f"Compliance mode is not supported for actuator: `{self.config.name}`")
-    
-    def _safe_stop_compliance_mode_step(self) -> None:
-        """Should be implemented by subclasses. Do not call directly.
-           Called by the ActuatorSystem to do a single step update while in compliance mode."""
-        raise NotImplementedError(f"Compliance mode is not supported for actuator: `{self.config.name}`")
-
     def _calibration_state_path(self, extension: str = ".json") -> Path:
         """Get the path to the calibration state file."""
         return get_calibration_state_dir() / f"{self.config.name}{extension}"
     
-    def in_safe_stop(self) -> bool:
-        """Check if the actuator is in safe stop."""
-        return self.system is not None and self.system.in_safe_stop()
+    #####################
+    # Telemetry Helpers #
+    #####################
     
-    def trigger_safe_stop(self) -> None:
-        """Trigger safe stop for the actuator system that this actuator belongs to."""
-        if self.system is None:
-            raise ValueError(f"Actuator {self.config.name} is not part of an actuator system")
-        self.system.trigger_safe_stop()
+    def has_feedback_delay(self, key: TelemetryParam[TTelemetryParamValue], threshold: Optional[float] = None) -> bool:
+        """Check if the actuator has feedback delay for a given parameter.
+        
+        Returns False until the robot has finished initializing. After that, returns True if the param has no value
+        in the telemetry manager.
+
+        Args:
+            key: The name of the telemetry channel to check feedback delay for.
+            threshold: The threshold for feedback delay. If None, will use the default threshold from the configs.
+        """
+        if not self.robot.is_initialized:
+            return False
+        latest_timestamp = self.telemetry.get_latest_timestamp(key, default=None)
+        threshold = self.config.feedback_delay_threshold if threshold is None else threshold
+        return latest_timestamp is None or timediff(float(latest_timestamp)) > threshold
+    
+    def check_warn_on_feedback_delay(
+        self, key: TelemetryParam[TTelemetryParamValue], threshold: Optional[float] = None
+    ) -> None:
+        """Check if the actuator has feedback delay for a given parameter and warn if so.
+
+        Will only warn once every `self.config.feedback_delay_warning_interval` seconds at most. Does nothing until
+        the robot has finished initializing, so startup does not warn while later systems are still coming up.
+        
+        Args:
+            key: The name of the telemetry channel to check feedback delay for.
+            threshold: The threshold for feedback delay. If None, will use the default threshold from the configs.
+        """
+        if not self.robot.is_initialized:
+            return
+        latest_timestamp = self.telemetry.get_latest_timestamp(key, default=None)
+        threshold = self.config.feedback_delay_threshold if threshold is None else threshold
+
+        if latest_timestamp is None or timediff(latest_timestamp) > threshold:
+            if timediff(self._last_feedback_delay_warning_time) < self.config.feedback_delay_warning_interval:
+                return
+            
+            delay_str = f"Parameter is None" if latest_timestamp is None else f"Delay: {timediff(latest_timestamp)}s"
+            warning(f"Actuator {self.config.name} has feedback delay for parameter {key} "
+                    f"(threshold: {threshold}s): {delay_str}")
+            self._last_feedback_delay_warning_time = currtime()
+
+
+TActuator = TypeVar("TActuator", bound=Actuator[Any, Any])
+"""Typevar bound to Actuator"""
 
 
 class ActuatorCalibrationError(Exception):
@@ -170,8 +205,8 @@ class ActuatorCalibrationError(Exception):
 
 
 def calibrate_actuator_group(
-    actuators: List[Actuator[TActuatorConfig]], 
-    allow_load: bool = False, 
+    actuators: Sequence[Actuator[TActuatorConfig, TTelemetryParameters]], 
+    load_calibration: Optional[bool] = None, 
     only_load: bool = False, 
     home: bool = True,
     multithreaded: bool = True,
@@ -180,28 +215,29 @@ def calibrate_actuator_group(
     
     Args:
         actuators: The list of actuators to calibrate.
-        allow_load: If True, allow the actuators to load calibration state from file instead of recalibrating.
-        only_load: If True, only load calibration state from file, do not recalibrate. `allow_load` must be True.
+        load_calibration: If True, load calibration state from file instead of recalibrating. None uses each actuator's
+            ``config.load_calibration``.
+        only_load: If True, only load calibration state from file, do not recalibrate. `load_calibration` must be True.
         home: If True, home the actuators after calibration.
         multithreaded: If True, calibrate the actuators all at once in multiple threads. Otherwise, one at a time.
     """
     if only_load:
-        if not allow_load:
+        if load_calibration is False:
             raise ValueError("Cannot only load calibration state without allowing load")
         for act in actuators:
-            act._calibrate(allow_load=True, only_load=True, home=home)
+            act._calibrate(load_calibration=True, only_load=True, home=home)
         return
     
     if not multithreaded:
         for act in actuators:
-            act._calibrate(allow_load=allow_load, home=home)
+            act._calibrate(load_calibration=load_calibration, only_load=only_load, home=home)
         return
     
     # Start all the calibration threads
-    threads: List[Tuple[FeatherThread, Actuator[TActuatorConfig]]] = []
+    threads: List[Tuple[FeatherThread[None], Actuator[TActuatorConfig, TTelemetryParameters]]] = []
     for act in actuators:
         name = f"calibrate_{act.config.name}"
-        kwargs = {'allow_load': allow_load, 'home': home}
+        kwargs = {"load_calibration": load_calibration, "only_load": only_load, "home": home}
         threads.append(
             (FeatherThread(step_target=act._calibrate, args=(), kwargs=kwargs, run_once=True, name=name).start(), act)
         )

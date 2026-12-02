@@ -1,5 +1,9 @@
 dist/
 build/
+install/
+.tools/
+log/
+docs/source/changelog.md
 **/.single_message_mode_test.txt
 **/test_instance_lock.txt
 

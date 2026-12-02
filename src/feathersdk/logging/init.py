@@ -1,39 +1,42 @@
 import os
 import sys
-import pprint
 from datetime import datetime
-from feathersdk.utils.feathertypes import *
+from feathersdk.utils.feathertypes import (
+    Final, PathLike, Union, FlushableStream, Literal, Dict, Optional, Any, Self, Path, Iterable, Set, Type, 
+    TracebackType, Callable, P, R,
+)
 from feathersdk.configs import PyDField, PyDBaseModel, PyDConfigDict, pyd_model_validator
-from feathersdk.utils.time import get_matching_wall_currtime_times, s2us, FeatherTime
+from feathersdk.utils.time import get_matching_wall_currtime_times
 from feathersdk.utils.featherthreads import FeatherThreadLock, FeatherThread
 from feathersdk.utils.math import KB, MB, GB
-from feathersdk.utils.featherthreads import register_reset_system_function
+from feathersdk.utils.system import register_reset_system_function
+from feathersdk.utils.constants import get_logs_dir
 
-from .levels import *
+from .levels import NOTICE, LoggingLevel
 from .loggers import FileLogger, StreamLogger, FeatherLogger, LOG_FILE_NAME, ROSLogger
-from .frame_node import FrameLoggingConfig, LoggingFrameNode
-from .log import LoggingNotInitializedError
+from .frame_node import FrameLoggingConfig as FrameLoggingConfig, LoggingFrameNode, DisableTagsType
 
 
-_ROOT_FRAME_NAME: Final[str] = ""
-"""The name of the root frame."""
+ROOT_FRAME_NAME: Final[str] = ""
+"""The name of the root logging frame."""
 
 
 class LoggingConfig(FrameLoggingConfig):
     """Configuration for logging. Uses `INFO` as the base default level if not set."""
-    model_config = PyDConfigDict(arbitrary_types_allowed=True)  # For the `console_out` field, SupportsWrite[str]
+    model_config = PyDConfigDict(arbitrary_types_allowed=True)  # For the `console_out` field, FlushableStream
 
     disable_file_logging: bool = PyDField(default=False)
     """Whether to disable file logging entirely."""
     disable_console_logging: bool = PyDField(default=False)
     """Whether to disable console logging entirely."""
-    log_parent_dir: PathLike = PyDField(default="/feathersys/logs")
-    """The parent directory to store our main log directory in. We will create a subdirectory within this directory for
-       each logging session, with its name being the logging initialization time. Child directories will be created
-       within that to store different types of logging data (IE: program logs, data monitoring, performance, etc.)."""
-    console_out: Union[SupportsWrite, Literal["stdout", "stderr"]] = PyDField(default="stdout")
+    log_parent_dir: Optional[PathLike] = PyDField(default=None)
+    """The parent directory to store our main log directory in. None uses the logs directory under the Feather root
+       (``get_logs_dir()``). We will create a subdirectory within this directory for each logging session, with its name
+       being the logging initialization time. Child directories will be created within that to store different types of
+       logging data (IE: program logs, data monitoring, performance, etc.)."""
+    console_out: Union[FlushableStream[str], Literal["stdout", "stderr"]] = PyDField(default="stdout")
     """The stream to log to the console to. Defaults to stdout. EG: sys.stdout, "stderr", etc."""
-    custom_levels: dict[str, FrameLoggingConfig] = PyDField(default_factory=dict)
+    custom_levels: Dict[str, FrameLoggingConfig] = PyDField(default_factory=dict)
     """A dictionary of qualified names of logging frame locations mapped to their logging configurations. All locations
        will use default logging levels of those immediately above them unless overridden by these more specific 
        configurations. You may add locations at different levels, and lower-level (deeper in the qualified name) 
@@ -66,14 +69,17 @@ class LoggingConfig(FrameLoggingConfig):
         """Set all None fields to their root defaults. Should only be called on the root config object at init time."""
         json_defaults = {
             key: value.json_schema_extra["root_default"] for key, value in self.__class__.model_fields.items() 
-            if value.json_schema_extra is not None and "root_default" in value.json_schema_extra
+            if isinstance(value.json_schema_extra, dict) and "root_default" in value.json_schema_extra
         }
         return self.shallow_copy_update_config(self.model_validate(json_defaults))
     
     @pyd_model_validator(mode="after")
     def validate_log_sizes(self) -> Self:
         if self.max_log_directory_size <= self.max_log_file_size:
-            raise ValueError(f"`{self.max_log_directory_size=}` must be greater than `{self.max_log_file_size=}`")
+            raise ValueError(
+                f"`max_log_directory_size={self.max_log_directory_size}` must be greater than "
+                f"`max_log_file_size={self.max_log_file_size}`"
+            )
         return self
     
     def set_using_ros_logger(self, logger: Any) -> None:
@@ -88,37 +94,37 @@ class _GlobalLoggingState(PyDBaseModel):
 
     initialized: bool = False
     """Whether logging has been initialized."""
-    config: LoggingConfig = None
+    config: LoggingConfig = PyDField(default=LoggingConfig())
     """The configuration for logging."""
-    main_log_dir: Path = ""
+    main_log_dir: Optional[Path] = None
     """The path to the main log directory, containing subdirectories for logs, monitoring, etc."""
-    logs_dir: Path = ""
+    logs_dir: Optional[Path] = None
     """Path to directory containing log files, child of `main_log_dir`."""
-    monitoring_dir: Path = ""
-    """Path to directory containing monitoring data, child of `main_log_dir`."""
-    loggers: dict[str, FeatherLogger] = PyDField(default_factory=dict)
+    monitoring_dir: Optional[Path] = None
+    """Path to directory containing monitoring data, child of `main_log_dir`. None until `init_logging()`."""
+    loggers: Dict[str, FeatherLogger] = PyDField(default_factory=dict)
     """A dictionary of all base python logging loggers, keyed by their name."""
-    logging_init_time: FeatherTime = FeatherTime(0.0)
+    logging_init_time: float = 0.0
     """The monotonic time logging was initialized at, gotten from `get_matching_wall_currtime_times()`."""
-    init_wall_time: FeatherTime = FeatherTime(0.0)
+    init_wall_time: float = 0.0
     """The wall time logging was initialized at, gotten from `get_matching_wall_currtime_times()`."""
-    frame_nodes: dict[str, LoggingFrameNode] = PyDField(default_factory=dict)
+    frame_nodes: Dict[str, LoggingFrameNode] = PyDField(default_factory=dict)
     """A dictionary of all logging frame nodes, keyed by their qualified name."""
-    last_overload_log_time: FeatherTime = FeatherTime(0.0)
+    last_overload_log_time: float = 0.0
     """The time the last overload warning was logged at."""
-    logging_file_size_check_time: FeatherTime = FeatherTime(0.0)
+    logging_file_size_check_time: float = 0.0
     """The time the last log file size check was performed at."""
     log_file_path: Optional[Path] = None
     """The path to the current log file. None if file logging is disabled."""
-    flushing_thread: Optional[FeatherThread] = None
+    flushing_thread: Optional[FeatherThread[None]] = None
     """The thread flushing logs to the file and console occasionally."""
 
     @property
     def root(self) -> LoggingFrameNode:
         """The root node of the logging frame hierarchy."""
-        if _ROOT_FRAME_NAME not in self.frame_nodes:  # The empty string is the root node
-            raise LoggingNotInitializedError("Logging has not been initialized.")
-        return self.frame_nodes[_ROOT_FRAME_NAME]
+        if ROOT_FRAME_NAME not in self.frame_nodes:  # The empty string is the root node
+            raise RuntimeError("Logging has not been initialized.")
+        return self.frame_nodes[ROOT_FRAME_NAME]
     
     def find_or_create_node(self, name: str) -> LoggingFrameNode:
         """Find the node for the given name. Creates new nodes as needed."""
@@ -140,9 +146,9 @@ _LOGGER_LOCK: FeatherThreadLock = FeatherThreadLock("logger")
 _FLUSHING_LOCK: FeatherThreadLock = FeatherThreadLock("flushing_logs")
 """The lock for flushing logs to the file and console."""
 
-_LOGGING_LOGS_DIR_NAME: Final[str] = "logs"
+_LOGGING_LOGS_DIRNAME = "logs"
 """The name of the directory containing the logging logs."""
-_MONITORING_DIR_NAME: Final[str] = "monitoring"
+_MONITORING_DIRNAME = "monitoring"
 """The name of the directory containing the monitoring data."""
 
 
@@ -162,7 +168,7 @@ def update_logging_frame_config(name: str, config: FrameLoggingConfig, propagate
 @_LOGGER_LOCK.with_lock
 def init_logging(config: LoggingConfig) -> None:
     """Initialize logging with the given config. Can be called multiple times to reinitialize with a new config."""
-    from feathersdk.logging.log import notice  # circular import
+    from feathersdk.logging.log import notice, log_json  # circular import
 
     # Reset logging if this is a re-initialization
     was_reinit = __GL_STATE.initialized
@@ -170,18 +176,20 @@ def init_logging(config: LoggingConfig) -> None:
         reset_logging()
     
     __GL_STATE.logging_init_time, __GL_STATE.init_wall_time, time_acc = get_matching_wall_currtime_times()
-    __GL_STATE.config = config.shallow_copy_update_root_defaults()
+    __GL_STATE.config = config.shallow_copy_update_root_defaults().frozen_copy()
 
     # Build the logging directories
     filename_time_fmt = datetime.fromtimestamp(__GL_STATE.init_wall_time).strftime('%Y%m%d_%H-%M-%S_%f')
-    __GL_STATE.main_log_dir = Path(__GL_STATE.config.log_parent_dir) / f'{filename_time_fmt}'
-    __GL_STATE.logs_dir = __GL_STATE.main_log_dir / _LOGGING_LOGS_DIR_NAME
-    __GL_STATE.monitoring_dir = __GL_STATE.main_log_dir / _MONITORING_DIR_NAME
+    log_pdir = __GL_STATE.config.log_parent_dir if __GL_STATE.config.log_parent_dir is not None else get_logs_dir()
+    main_log_dir = Path(log_pdir) / f'{filename_time_fmt}'
+    __GL_STATE.main_log_dir = main_log_dir
+    __GL_STATE.logs_dir = main_log_dir / _LOGGING_LOGS_DIRNAME
+    __GL_STATE.monitoring_dir = main_log_dir / _MONITORING_DIRNAME
     os.makedirs(__GL_STATE.logs_dir, exist_ok=True)
     os.makedirs(__GL_STATE.monitoring_dir, exist_ok=True)
 
     # Configure the frame logging levels
-    __GL_STATE.frame_nodes[_ROOT_FRAME_NAME] = LoggingFrameNode(_ROOT_FRAME_NAME, None, __GL_STATE.config)
+    __GL_STATE.frame_nodes[ROOT_FRAME_NAME] = LoggingFrameNode(ROOT_FRAME_NAME, None, __GL_STATE.config)
     for name, conf in __GL_STATE.config.custom_levels.items():
         __GL_STATE.find_or_create_node(name).update_config(conf)
 
@@ -220,12 +228,19 @@ def init_logging(config: LoggingConfig) -> None:
     __GL_STATE.initialized = True
 
     if __GL_STATE.config.log_init_info:
+        from feathersdk import __version__
         init_str = "re-initialized" if was_reinit else "initialized"
         path_str = __GL_STATE.log_file_path if __GL_STATE.log_file_path is not None else "(file logging disabled)"
-        notice(f"Logging {init_str} in file: {path_str}\nConfig: {pprint.pformat(__GL_STATE.config.model_dump())}")
-
         t_str = datetime.fromtimestamp(__GL_STATE.init_wall_time).strftime("%Y-%m-%d %H:%M:%S.%f %Z")
-        notice(f"Logging {init_str} at: {t_str} (wall time: {__GL_STATE.init_wall_time}, accuracy: {s2us(time_acc)}us)")
+        notice(f"Feathersdk version {__version__} logging {init_str} at {t_str} in file: {path_str}")
+
+        log_json(NOTICE, "logging_init", {
+            "reinitialized": was_reinit,
+            "version": __version__,
+            "wall_time": __GL_STATE.init_wall_time,
+            "monotonic_time": __GL_STATE.logging_init_time,
+            "accuracy": time_acc,
+        })
 
     flush_logs()
 
@@ -260,8 +275,8 @@ def flush_logs() -> None:
 class _LoggingOverride:
     """A context manager for overriding the logging configuration for a block of code.
     
-    Can be used either as a context manager like `with _LoggerOverride(...)` or as a function decorator like 
-    `@_LoggerOverride(...)`.
+    Can be used either as a context manager like `with logging_override(...)` or as a function decorator like 
+    `@logging_override(...)`.
 
     Args:
         console_level: The level to log to console at. Leave unset to use the old value. Set to DISABLE_LOGGING to 
@@ -270,44 +285,70 @@ class _LoggingOverride:
             file logging.
         debug_tags: The tags to filter messages by. Set to `DISABLE_TAGS` to disable filtering. Set to None to use the 
             old value.
+        name: Qualified name of the frame to override. Defaults to the root frame. Child frames are still filtered
+            through this node when walking parents.
+        propagate: If True, copy the override into existing child frames (same as `update_logging_frame_config`).
+            `max_rate` / `leniency` throttlers are not updated on children.
     """
 
     def __init__(
         self,
         console_level: Optional[LoggingLevel] = None,
         file_level: Optional[LoggingLevel] = None,
-        debug_tags: Optional[Iterable[str]] = None,
+        debug_tags: Optional[Union[str, Iterable[str], DisableTagsType]] = None,
+        name: str = ROOT_FRAME_NAME,
+        propagate: bool = False,
     ) -> None:
         self.console_level = console_level
         self.file_level = file_level
-        self.debug_tags = debug_tags
+        self.name = name
+        self.propagate = propagate
+        
+        self.debug_tags: Optional[Union[Set[str], Literal[False]]] = FrameLoggingConfig._validate_debug_tags(debug_tags)
 
-        self._old_root: Optional[FrameLoggingConfig] = None
+        self._node: Optional[LoggingFrameNode] = None
+        self._old_configs: Optional[Dict[str, FrameLoggingConfig]] = None
     
     @_LOGGER_LOCK.with_lock
     def __enter__(self) -> None:
-        if self._old_root is not None:
+        if self._old_configs is not None:
             raise RuntimeError("Cannot enter the same logging override context manager multiple times.")
         
-        self._old_root = _GL_STATE().root.config.model_copy()
-
-        _GL_STATE().root.config = self._old_root.model_copy(update={
-            "console_level": self.console_level if self.console_level is not None else self._old_root.console_level,
-            "file_level": self.file_level if self.file_level is not None else self._old_root.file_level,
-            "debug_tags": self.debug_tags if self.debug_tags is not None else self._old_root.debug_tags,
-        })
+        self._node = _GL_STATE().find_or_create_node(self.name)
+        self._old_configs = {
+            n.qual_name: n.config.model_copy() for n in _logging_override_nodes(self._node, self.propagate)
+        }
+        self._node.update_config(FrameLoggingConfig(
+            console_level=self.console_level,
+            file_level=self.file_level,
+            debug_tags=self.debug_tags,
+        ), propagate=self.propagate)
     
     @_LOGGER_LOCK.with_lock
     def __exit__(
         self, exc_type: Optional[Type[BaseException]], exc_value: Optional[BaseException], tb: Optional[TracebackType]
     ) -> None:
-        _GL_STATE().root.config = self._old_root
+        try:
+            if self._old_configs is not None:
+                for qual_name, config in self._old_configs.items():
+                    _GL_STATE().frame_nodes[qual_name].config = config
+        finally:
+            self._node = None
+            self._old_configs = None
     
     def __call__(self, func: Callable[P, R]) -> Callable[P, R]:
         def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
             with self:
                 return func(*args, **kwargs)
         return wrapped
+
+
+def _logging_override_nodes(node: LoggingFrameNode, propagate: bool) -> Iterable[LoggingFrameNode]:
+    """Yield ``node``, and its descendants when ``propagate`` is True."""
+    yield node
+    if propagate:
+        for child in node.children.values():
+            yield from _logging_override_nodes(child, True)
 
 
 logging_override = _LoggingOverride
@@ -321,3 +362,9 @@ def __on_system_reset_logging(forked: bool) -> None:
 
 
 register_reset_system_function(__on_system_reset_logging)
+
+
+def get_main_log_dir() -> Optional[Path]:
+    """The running process's log directory (`/feathersys/logs/<run>`: `logs/` and `monitoring/` are its children), or
+    None before `init_logging()`. For reading this run's events and recordings while the robot runs."""
+    return __GL_STATE.main_log_dir

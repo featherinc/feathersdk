@@ -1,6 +1,10 @@
 """Contains base classes for configs and objects that require them"""
 import inspect
-from feathersdk.utils.feathertypes import *
+from feathersdk.utils.feathertypes import (
+    Dict, Any, get_union_types, PathLike, Path, Self, Union, SupportsWrite, Optional, Type, SupportsRead, Generator, 
+    ensure, get_type_origin, Literal, get_type_args, NoneType, isclass, UniqueEnum, TypeVar, TypeHint, Set, ForwardRef,
+    Tuple, ABCMeta, cast, Generic, Callable,
+)
 from feathersdk.utils.files import thread_safe_file_writer
 from pydantic import BaseModel as _PydanticBaseModel, ConfigDict as PyDConfigDict, Field as PyDField, \
     model_validator as pyd_model_validator, AfterValidator as PyDAfterValidator, \
@@ -12,10 +16,8 @@ TEST_DEFAULT = "testing_default"
 """The key in the json_schema_extra dictionary to use for the testing default value."""
 
 
-def testdef(value: Any, **kwargs: Any) -> dict[str, Any]:
-    """A helper function to create a dictionary with the testing default value. Double-Splat it into PyDField()
-       Any extra kwargs will be passed to the json_schema_extra dictionary."""
-    return {'json_schema_extra': {TEST_DEFAULT: value, **kwargs}}
+assert get_union_types(PathLike) == (str, Path)
+"""We assume this below in the PyDBaseModel just to make the type checker happy."""
 
 
 class PyDBaseModel(_PydanticBaseModel):
@@ -30,7 +32,7 @@ class PyDBaseModel(_PydanticBaseModel):
             perms: The permissions to set on the final file. Should be a value between 0o000 and 0o777.
             kwargs: Additional keyword arguments to pass to `model_dump_json`.
         """
-        if isinstance(file_path, get_union_types(PathLike)):
+        if isinstance(file_path, (str, Path)):
             with thread_safe_file_writer(file_path, 'w', perms=perms) as f:
                 f.write(self.model_dump_json(**kwargs))
         else:
@@ -39,19 +41,18 @@ class PyDBaseModel(_PydanticBaseModel):
     @classmethod
     def json_load(cls: Type[Self], file_path: Union[PathLike, SupportsRead[str]], **kwargs: Any) -> Self:
         """Load this object from a JSON file or IO stream."""
-        if isinstance(file_path, get_union_types(PathLike)):
+        if isinstance(file_path, (str, Path)):
             with open(file_path, "r") as f:
                 return cls.model_validate_json(f.read(), **kwargs)
         else:
             return cls.model_validate_json(file_path.read(), **kwargs)
     
-    def model_dump_dict(self) -> dict[str, Any]:
+    def model_dump_dict(self) -> Dict[str, Any]:
         """Dump this object to a dictionary of plain python values (no serialization)"""
         return {k: getattr(self, k) for k in type(self).model_fields.keys()}
 
-    # Change default __iter__ to return values instead of (name, value) tuples.
-    def __iter__(self) -> Iterator[Any]:
-        return iter(self.model_dump().values())
+    def __iter__(self) -> Generator[Any, None, None]:
+        yield from self.model_dump().values()
     
     @classmethod
     def _test_default(cls: Type[Self], **kwargs: Any) -> Self:
@@ -61,53 +62,88 @@ class PyDBaseModel(_PydanticBaseModel):
             if field.default not in [None, PydanticUndefined]:
                 ret[name] = field.default
                 continue
-            elif field.default_factory not in [None, PydanticUndefined]:
-                ret[name] = field.default_factory()
+            elif field.default_factory is not None and cast(object, field.default_factory) is not PydanticUndefined:
+                ret[name] = field.get_default(call_default_factory=True, validated_data=ret)
                 continue
-            elif field.json_schema_extra not in [None, PydanticUndefined] and TEST_DEFAULT in field.json_schema_extra:
+            elif isinstance(field.json_schema_extra, dict) and TEST_DEFAULT in field.json_schema_extra.keys():
                 ret[name] = field.json_schema_extra[TEST_DEFAULT]
                 continue
 
             # Could not make good default, attempt to create ourselves.
-            ret[name] = _create_default_for_field(field, name)
+            ret[name] = _create_default_for_annotation(ensure(field.annotation), name)
             
         ret.update({k: v for k, v in kwargs.items() if k in ret})
         return cls(**ret)
 
-def _create_default_for_field(field: PyDField, name: str) -> Any:
-    """Create a default value for a field."""
-    # Circular imports
-    from feathersdk.utils.math import NumericRange
+    def frozen_copy(self: Self) -> Self:
+        """Return a copy whose fields cannot be changed. Nested configs are frozen too.
 
-    if field.annotation in [int, float]:
-        return field.annotation(0)
-    elif field.annotation in [str]:
+        Containers and nested configs are copied. Other objects, such as streams and loggers, stay shared so the
+        caller still owns them. Only this instance is frozen. The caller's instance stays mutable.
+        """
+        def frozen_value(value: Any) -> Any:
+            if isinstance(value, PyDBaseModel):
+                return value.frozen_copy()
+            if isinstance(value, dict):
+                return {k: frozen_value(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple, set)):
+                return type(value)(frozen_value(item) for item in value)
+            return value
+
+        copied = self.model_copy(deep=False)
+        for name in type(copied).model_fields:
+            object.__setattr__(copied, name, frozen_value(getattr(copied, name)))
+        object.__setattr__(copied, "__copy_frozen__", True)
+
+        return copied
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if self.__dict__.get("__copy_frozen__"):
+            raise RuntimeError("Cannot set attributes on a frozen config.")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if self.__dict__.get("__copy_frozen__"):
+            raise RuntimeError("Cannot delete attributes on a frozen config.")
+        super().__delattr__(name)
+
+
+def _create_default_for_annotation(annotation: object, name: str) -> Any:
+    """Create a default value for a type annotation.
+
+    ``annotation`` is ``object`` so this accepts both ``type`` and Pydantic 2.14's ``TypeForm``.
+    """
+    ann = cast(Type[Any], annotation)
+    if ann in [int, float]:
+        return ann(0)
+    elif ann in [str]:
         return ""
-    elif field.annotation in [bool]:
+    elif ann in [bool]:
         return False
-    elif field.annotation in [list, tuple, set, dict]:
-        return field.annotation()
-    elif field.annotation is NumericRange:
-        return NumericRange(0, 0)
-    elif get_type_origin(field.annotation) is Literal:
-        lit_args = get_type_args(field.annotation)
+    elif ann in [list, tuple, set, dict]:
+        return ann()
+    elif get_type_origin(ann) is Literal:
+        lit_args = get_type_args(ann)
         if len(lit_args) == 0:
-            raise ValueError(f"Literal field `{name}` has no values: `{field.annotation}`")
+            raise ValueError(f"Literal field `{name}` has no values: `{annotation}`")
         return lit_args[0]
-    elif get_type_origin(field.annotation) is Union:
-        union_args = get_type_args(field.annotation)
+    elif get_type_origin(ann) is Union:
+        union_args = get_type_args(ann)
         if len(union_args) == 0:
-            raise ValueError(f"Union field `{name}` has no values: `{field.annotation}`")
-        return _create_default_for_field(union_args[0], f"{name}.Union")
-    elif isclass(field.annotation) and issubclass(field.annotation, UniqueEnum):
-        return list(field.annotation)[0]
-    elif isclass(field.annotation) and issubclass(field.annotation, PyDBaseModel):
-        return field.annotation._test_default()
+            raise ValueError(f"Union field `{name}` has no values: `{annotation}`")
+        # Optional fields are a union with None. Keep None instead of inventing the other member.
+        if any(arg is NoneType for arg in union_args):
+            return None
+        return _create_default_for_annotation(union_args[0], f"{name}.Union")
+    elif isclass(ann) and issubclass(ann, UniqueEnum):
+        return list(ann)[0]
+    elif isclass(ann) and issubclass(ann, PyDBaseModel):
+        return ann._test_default()
     else:
-        raise ValueError(f"Could not create default for field `{name}` with annotation `{field.annotation}`")
+        raise ValueError(f"Could not create default for field `{name}` with annotation `{annotation}`")
 
 
-TConfig = TypeVar("TConfig", bound=PyDBaseModel)
+TConfig = TypeVar("TConfig", bound=PyDBaseModel, covariant=True)
 
 
 class PyDFrozenBaseModel(PyDBaseModel):
@@ -115,23 +151,15 @@ class PyDFrozenBaseModel(PyDBaseModel):
     model_config = PyDConfigDict(frozen=True)
 
 
-class PyDSequencedMixin(Generic[T]):
-    """Mixin class to add Sequence-like functions to a pydantic model."""
-    def __len__(self) -> int:
-        return len(self.__class__.model_fields)
-    def __getitem__(self, index: int) -> T:
-        return list(self.__iter__())[index]
+_CONFIGURABLE_CLASS_TO_CONFIG: Dict[str, Union[Type[PyDBaseModel], TypeVar]] = {}
+"""A dictionary mapping configurable class names to their configuration classes or TypeVars."""
 
 
-_CONFIGURABLE_CLASS_TO_CONFIG: dict[str, Type[TConfig]] = {}
-"""A dictionary mapping configurable class names to their configuration classes."""
-
-
-_CONFIG_CLASS_TO_CONFIGURABLE: dict[str, Type['Configurable[TConfig]']] = {}
+_CONFIG_CLASS_TO_CONFIGURABLE: Dict[str, Type['Configurable[PyDBaseModel]']] = {}
 """A dictionary mapping configuration class names to their configurable classes."""
 
 
-def _resolve_for_class(name: str, cls: type, subst: dict[TypeVar, TypeHint], seen: set[type]) -> Union[TypeHint, None]:
+def _resolve_for_class(name: str, cls: type, subst: Dict[TypeVar, TypeHint], seen: Set[type]) -> Union[TypeHint, None]:
     """Resolve the config type-expression for an already-created class, expressed in its typevars."""
     if cls in seen:
         raise TypeError(f"Cyclic configurable inheritance while resolving config type for {name}: {cls}")
@@ -149,7 +177,7 @@ def _resolve_for_class(name: str, cls: type, subst: dict[TypeVar, TypeHint], see
 
 
 def _get_expected_from_TH(
-    name: str, t_hint: Any, subst: Optional[dict[TypeVar, TypeHint]] = None, seen: Optional[set[type]] = None
+    name: str, t_hint: Any, subst: Optional[Dict[TypeVar, TypeHint]] = None, seen: Optional[Set[type]] = None
 ) -> Union[TypeHint, None]:
     """Returns the expected config type implied by a Type Hint, or None if the type hint is not for a config class."""
     subst, seen = ({}, set()) if subst is None else (subst, seen)
@@ -171,7 +199,7 @@ def _get_expected_from_TH(
 
     # Indirect: SomeBase[...] where SomeBase ultimately inherits Configurable[...]
     if isclass(origin) and issubclass(origin, Configurable):
-        params: tuple[TypeVar, ...] = getattr(origin, "__parameters__", ())
+        params: Tuple[TypeVar, ...] = getattr(origin, "__parameters__", ())
 
         # If the base is parameterized (e.g. Base[X]), map its type vars to the provided args.
         next_subst = dict(subst)
@@ -181,13 +209,13 @@ def _get_expected_from_TH(
             for tv, arg in zip(params, args):
                 next_subst[tv] = _substitute_typevars(arg)
 
-        expr = _resolve_for_class(name, origin, next_subst, seen)
+        expr = _resolve_for_class(name, origin, next_subst, ensure(seen))
         return expr
 
     return None
 
 
-def _get_expected_config_class(name: str, dct: dict[str, Any]) -> Type[TConfig]:
+def _get_expected_config_class(name: str, dct: Dict[str, Any]) -> Union[Type[PyDBaseModel], TypeVar]:
     """Infer the config type for a `Configurable` subclass from its declared generic bases.
 
     Requirements:
@@ -239,7 +267,7 @@ class _ConfigurableMetaClass(ABCMeta):
 
     Subclass of ABCMeta to ensure that the new configurable class can optionally be an ABC.
     """
-    def __new__(cls, name: str, bases: tuple[type, ...], dct: dict[str, Any]) -> Type['Configurable[TConfig]']:
+    def __new__(cls, name: str, bases: Tuple[type, ...], dct: Dict[str, Any]) -> '_ConfigurableMetaClass':
         if name == "Configurable":  # Skip any of the below checks for the base `Configurable` class.
             return super().__new__(cls, name, bases, dct)
         
@@ -300,7 +328,7 @@ class _ConfigurableMetaClass(ABCMeta):
             if exp_cls.__name__ in _CONFIG_CLASS_TO_CONFIGURABLE:
                 cn = _CONFIG_CLASS_TO_CONFIGURABLE[exp_cls.__name__].__name__
                 raise TypeError(f"Config `{exp_cls.__name__}` is already used by another configurable class: `{cn}`")
-            _CONFIG_CLASS_TO_CONFIGURABLE[exp_cls.__name__] = new_cls
+            _CONFIG_CLASS_TO_CONFIGURABLE[exp_cls.__name__] = cast(Type['Configurable[PyDBaseModel]'], new_cls)
         
         return new_cls
 
@@ -313,67 +341,60 @@ class Configurable(Generic[TConfig], metaclass=_ConfigurableMetaClass):
     def __new__(cls, config: TConfig, *args: Any, **kwargs: Any) -> Self:
         # Check the given config is of the expected type. Allow subclasses if expected is TypeVar, exact class if not.
         expected = _CONFIGURABLE_CLASS_TO_CONFIG[cls.__name__]
-        if isinstance(expected, TypeVar) and not isinstance(config, expected.__bound__):  # TypeVar bound
-            raise InvalidConfigTypeError(config, cls, expected.__bound__, typevar=True)
-        elif not isinstance(expected, TypeVar) and not config.__class__ is expected:  # Non-TypeVar expected strict
-            raise InvalidConfigTypeError(config, cls, expected, typevar=False)
+        cn = config.__class__.__name__
+        if isinstance(expected, TypeVar):
+            bound = expected.__bound__
+            if bound is None or not isclass(bound) or not issubclass(bound, PyDBaseModel):
+                n = PyDBaseModel.__name__
+                raise TypeError(f"Configurable `{cls.__name__}`'s config TypeVar `{expected}` must be bound to `{n}`")
+            if not isinstance(config, bound):
+                raise TypeError(f"Configurable `{cls.__name__}`'s config `{cn}` not subclass of `{bound.__name__}`")
+        elif config.__class__ is not expected:
+            raise TypeError(f"Configurable `{cls.__name__}`'s config `{cn}` not expected class `{expected.__name__}`")
         
-        # Create the new instance and set the config
-        from feathersdk.utils.base_classes import super_new  # Circular import
-        ret = super_new(Configurable, cls, config, *args, **kwargs)
-        ret.config = config
+        # Keep a frozen copy. The caller's config stays editable.
+        mro_next = cls.__mro__[cls.__mro__.index(Configurable) + 1]
+        ret = object.__new__(cls) if cast(object, mro_next.__new__) is object.__new__ else \
+            mro_next.__new__(cls, *args, **kwargs)
+        ret.config = config.frozen_copy()
         return ret
     
     def __init__(self, config: TConfig, *args: Any, **kwargs: Any) -> None:
         pass
 
-    def __getnewargs_ex__(self) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    def __getnewargs_ex__(self) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:
         return (self.config,), {}
 
 
-TConfigurable = TypeVar("TConfigurable", bound=Configurable)
+TConfigurable = TypeVar("TConfigurable", bound=Configurable[Any])
 
 
-#@make_exception_pickleable  # TODO: can't make pickleabe due to circular import. Need to fix that at some point...
-class InvalidConfigTypeError(Exception):
-    """An exception raised when an invalid configuration is provided to a configurable class."""
-    def __init__(self, config: PyDBaseModel, cfgable: Type['Configurable'], expected: TConfig, typevar: bool) -> None:
-        strictness = "class or subclass of" if typevar else "exact class"
-        super().__init__(f"Invalid configuration type provided to {cfgable.__name__}(). Expected {strictness} "
-                         f"`{expected.__name__}` got `{type(config).__name__}`.")
-
-
-def create_from_config(expected: Type[TConfigurable], config: Optional[TConfig]) -> Optional[TConfigurable]:
+def create_from_config(
+    expected: Callable[..., TConfigurable], config: Optional[TConfig], *args: Any, **kwargs: Any
+) -> Optional[TConfigurable]:
     """Create a new instance of the configurable class from the given configuration. Returns None if config is None.
     
     Args:
-        expected: The type of the configurable class that should be created. Mostly used for type hints. You can leave
-            as default value and everything will work the same at runtime.
+        expected: Class the created object must be an instance of, including an abstract base. Mostly used for type
+            hints. The instance itself is built from the class registered for ``config``, not by calling ``expected``.
         config: The configuration to create the configurable class from, or None to return None.
+        *args: The arguments to pass to the configurable class's __init__ method.
+        **kwargs: The keyword arguments to pass to the configurable class's __init__ method.
     """
     if config is None:
         return None
     
     if config.__class__.__name__ not in _CONFIG_CLASS_TO_CONFIGURABLE:
         raise TypeError(f"Configuration class `{config.__class__.__name__}` is not a known configurable class.")
-    ret = _CONFIG_CLASS_TO_CONFIGURABLE[config.__class__.__name__](config)
+    ret = _CONFIG_CLASS_TO_CONFIGURABLE[config.__class__.__name__](config, *args, **kwargs)
 
-    # Should be unreachable if we have no bugs, but it satisfies the type checker.
-    if not isinstance(ret, expected):
+   # Should be unreachable if we have no bugs, but it satisfies the type checker.
+    if not isinstance(ret, cast(Type[TConfigurable], expected)):
         raise TypeError(f"`{ret.__class__.__name__}` is not expected type `{expected.__name__}`.")
     
     return ret
 
 
-# Commonly used validated/annotated fields
-def _as_path(value: PathLike) -> Path:
-    """Convert a string/path to a Path object."""
-    return Path(value)
-
-PathField = Annotated[Path, PyDBeforeValidator(_as_path)]
-
-
-__all__ = ["Configurable", "TConfig", "PyDBaseModel", "PyDFrozenBaseModel", "PyDSequencedMixin", "TConfigurable",
-           "PyDConfigDict", "pyd_model_validator", "PyDAfterValidator", "InvalidConfigTypeError", "create_from_config",
-           "PyDField", "PyDBeforeValidator", "InvalidConfigTypeError", "pyd_field_validator", "ValidationError",
-           "PathField", "testdef"]
+__all__ = ["Configurable", "TConfig", "PyDBaseModel", "PyDFrozenBaseModel", "TConfigurable", "PyDConfigDict", 
+           "pyd_model_validator", "PyDAfterValidator", "create_from_config", "PyDField", "PyDBeforeValidator", 
+           "pyd_field_validator", "ValidationError"]

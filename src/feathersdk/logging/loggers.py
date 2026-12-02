@@ -1,5 +1,8 @@
-from feathersdk.utils.feathertypes import *
-from feathersdk.telemetry.circular_buffer import CircularBuffer
+from collections import deque
+
+from feathersdk.utils.feathertypes import (
+    TYPE_CHECKING, Final, abstractmethod, FlushableStream, Any, PathLike, Path, Optional, List, ensure
+)
 from feathersdk.utils import FeatherShellProcess, Steppable
 
 from .levels import LoggingLevel
@@ -22,7 +25,7 @@ class FeatherLogger:
     def __init__(self, name: str, config: 'LoggingConfig'):
         self.name = name
         self.config = config
-        self.buffer: CircularBuffer[str] = CircularBuffer(config.logging_buffer_size, str)
+        self.buffer: deque[str] = deque(maxlen=config.logging_buffer_size)
     
     def log(self, msg: str) -> None:
         """Add a message to the logger's buffer, to be flushed at a later time."""
@@ -35,14 +38,15 @@ class FeatherLogger:
 
 class StreamLogger(FeatherLogger):
     """A logger that writes to an output stream."""
-    def __init__(self, name: str, stream: FlushableStream, config: 'LoggingConfig'):
+    def __init__(self, name: str, stream: FlushableStream[str], config: 'LoggingConfig'):
         super().__init__(name, config)
         self.stream = stream
     
     def flush(self) -> None:
         """Flush the logger's buffer to the stream."""
         while len(self.buffer) > 0:
-            self.stream.write(self.buffer.pop(0))
+            self.stream.write(self.buffer.popleft())
+        self.stream.flush()
 
 
 class ROSLogger(FeatherLogger):
@@ -51,8 +55,8 @@ class ROSLogger(FeatherLogger):
         super().__init__(name, config)
         self.logger = logger
 
-    def log(self, msg: str, level: LoggingLevel) -> None:
-        """Log a message to the ROS logger."""
+    def log(self, msg: str, *, level: LoggingLevel = LoggingLevel.INFO) -> None:
+        """Log a message to the ROS logger at ``level``. Defaults to INFO."""
         if level == LoggingLevel.TRACE or level == LoggingLevel.DEBUG:
             self.logger.debug(msg)
         elif level == LoggingLevel.INFO or level == LoggingLevel.NOTICE:
@@ -150,6 +154,7 @@ class FileLogger(FeatherLogger):
         """Flush the logger's buffer to the file."""
         with open(self.file_path, "a") as f:
             while len(self.buffer) > 0:
-                f.write(self.buffer.pop(0))
+                f.write(ensure(self.buffer.popleft()))
+            f.flush()
         
         self.filesize_checker.step()

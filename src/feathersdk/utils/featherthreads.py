@@ -2,21 +2,24 @@ import os
 import contextlib
 import threading
 import subprocess
-import multiprocessing as mp
 import signal
 import getpass
 from queue import Empty as MpQueueEmptyError
 from multiprocessing import Queue as MpQueue
 from threading import Event as ThreadEvent
 from multiprocessing.synchronize import Event as MpEvent
-from multiprocessing.context import BaseContext
+from multiprocessing.context import BaseContext, SpawnProcess
 from multiprocessing import get_context as MpContext
 
 from .time import exponential_timeout, currtime, s2ns
-from feathersdk.configs import PyDFrozenBaseModel
-from .feathertypes import *
-from .exceptions import make_exception_pickleable, try_log_exc, suppress, format_exc
+from feathersdk.configs import PyDBaseModel
+from .feathertypes import (
+    Optional, Dict, Any, TypeVar, Callable, Generic, Union, Tuple, Self, Literal, Generator, SentinelType, P, R,
+    ensure, abstractmethod, SENTINEL, assert_nonsentinel, List, ExceptionTypeHint, TracebackType, TypedDict, cast
+)
+from .exceptions import try_log_exc, suppress, format_exc
 from .base_classes import Steppable, Abortable
+from .system import register_reset_system_function, _reset_system
 
 
 _ABORT_ALL_TERMINATE_TIMEOUT: float = 5.0
@@ -33,39 +36,10 @@ def set_abort_all_timeouts(terminate_timeout: float, kill_timeout: float) -> Non
     _ABORT_ALL_KILL_TIMEOUT = kill_timeout
 
 
-__RESET_SYSTEM_FUNCTIONS: list[Callable[[bool], None]] = []
-
-def register_reset_system_function(func: Callable[[bool], None]) -> None:
-    """Register a function to be called when trying to fully reset the system, such as after a fork/spawn. Callbacks 
-       will be called in insertion order."""
-    if func not in __RESET_SYSTEM_FUNCTIONS:
-        __RESET_SYSTEM_FUNCTIONS.append(func)
-
-def _reset_system(forked: bool) -> None:
-    """Function to be called when trying to fully reset the system, such as after a fork/spawn."""
-    for func in __RESET_SYSTEM_FUNCTIONS:
-        func(forked)
-
-def __reset_on_fork() -> None:
-    _reset_system(forked=True)
-
-def __before_fork_warnings() -> None:
-    """Warnings to be called before a fork in child process."""
-    from feathersdk.logging import warning
-    msg = "Forking is not supported in FeatherThreads. You should use `spawn` instead. There may be deadlocks!"
-    warning(msg)
-
-
-os.register_at_fork(before=__before_fork_warnings, after_in_child=__reset_on_fork)
-
-
-@make_exception_pickleable
-class FeatherThreadLockTimeoutError(Exception):
-    """Raised when a thread lock times out."""
-    def __init__(self, lock_name: str, timeout: float):
-        self.lock_name = lock_name
-        self.timeout = timeout
-        super().__init__(f"Failed to acquire lock \"{lock_name}\" within {timeout} seconds")
+class _FeatherThreadLockPickleState(TypedDict):
+    """The state of a FeatherThreadLock for pickling."""
+    name: str
+    timeout: float
 
 
 class FeatherThreadLock:
@@ -89,20 +63,22 @@ class FeatherThreadLock:
     
     def __enter__(self) -> Self:
         if not self._lock.acquire(blocking=True, timeout=self.timeout):
-            raise FeatherThreadLockTimeoutError(self.name, self.timeout)
+            raise TimeoutError(f"Failed to acquire lock \"{self.name}\" within {self.timeout} seconds")
         return self
     
-    def __exit__(self, *args: Any, **kwargs: Any) -> bool:
+    def __exit__(
+        self, exc_type: Optional[ExceptionTypeHint], exc: Optional[BaseException], tb: Optional[TracebackType]
+    ) -> Literal[False]:
         self._lock.release()
         return False  # Don't suppress exceptions
     
-    def __getstate__(self) -> dict[str, Any]:
+    def __getstate__(self) -> _FeatherThreadLockPickleState:
         return {
             "name": self.name,
             "timeout": self.timeout,
         }
     
-    def __setstate__(self, state: dict[str, Any]) -> None:
+    def __setstate__(self, state: _FeatherThreadLockPickleState) -> None:
         self._lock = threading.RLock()
         self.name = state["name"]
         self.timeout = state["timeout"]
@@ -115,29 +91,35 @@ class FeatherThreadLock:
         return wrapper
 
 
+class _FeatherThreadEventPickleState(TypedDict):
+    """The state of a FeatherThreadEvent for pickling."""
+    _event_is_set: bool
+
+
 class FeatherThreadEvent(ThreadEvent):
     """Custom threading.Event, mainly for pickling."""
-    def __getstate__(self) -> dict[str, Any]:
+    def __getstate__(self) -> _FeatherThreadEventPickleState:
         return {"_event_is_set": self.is_set()}
     
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        self.__init__()
+    def __setstate__(self, state: _FeatherThreadEventPickleState) -> None:
+        FeatherThreadEvent.__init__(self)
         if state["_event_is_set"]:
             self.set()
 
 
-_EXISTING_EXECUTABLES: dict[str, '_FeatherExecutable'] = {}
+ExecutableType = Any
+"""Type of a feather executable object."""
+
+
+_EXISTING_EXECUTABLES: Dict[str, '_FeatherExecutable[ExecutableType, Any]'] = {}
 _EXISTING_EXECUTABLES_LOCK: FeatherThreadLock = FeatherThreadLock("_EXISTING_EXECUTABLES")
 _EXECUTABLES_ABORT: bool = False
-
-_NO_RESULT: SentinelType = SENTINEL
-"""Sentinel value to indicate that the target function has not yet returned a value."""
 
 _DEFAULT_EXEC_TIMEOUT_SECONDS: float = 10.0
 """The default timeout in seconds to wait for an executable to complete when calling `wait()`."""
 
 
-TExecutable = TypeVar('TExecutable')
+TExecutable = TypeVar('TExecutable', bound=ExecutableType)
 """Type variable for the actual running executable object."""
 
 _DISABLE_EXECUTABLE_START: bool = False
@@ -153,13 +135,6 @@ def disable_executable_start() -> Generator[None, None, None]:
     _DISABLE_EXECUTABLE_START = False
 
 
-@make_exception_pickleable
-class FeatherExecutableError(Exception):
-    """Raised when an executable object raises an error."""
-    def __init__(self, *, err_msg: str = ""):
-        super().__init__(err_msg)
-
-
 class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
     """Base class for all executable objects.
 
@@ -170,18 +145,21 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
         at a time.
     writable: ``bool``
         Whether the executable can have data written to it. If False, any calls to `send_data()` will raise an error.
-    on_abort: ``Optional[Callable[[], Any]]``
+    on_abort: ``Optional[Callable[[], None]]``
         Optional function to call in child process/thread when the executable is aborted.
     log_error: ``bool``
         Whether to log an error that was raised by the executable. By default, errors are logged.
     """
+
+    _executable: TExecutable
+    """The executable object."""
 
     @_EXISTING_EXECUTABLES_LOCK.with_lock
     def __init__(
         self, 
         name: Union[str, None], 
         writable: bool = False, 
-        on_abort: Optional[Callable[[], Any]] = None,
+        on_abort: Optional[Callable[[], None]] = None,
         log_error: bool = True,
     ) -> None:
         if _EXECUTABLES_ABORT:
@@ -192,26 +170,26 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
         self.name = f"{self.__class__.__name__}-{int(s2ns(currtime()))}" if name is None else name
         
         self._started: bool = False
-        self._result: Union[R, SentinelType] = _NO_RESULT
+        self._result: Union[R, SentinelType] = SENTINEL
         self._on_abort = on_abort
         self._start_time: Optional[float] = None
         self._writable = writable
         self._terminated = FeatherThreadEvent()
         self._killed = False
-        self._executable: Optional[TExecutable] = None
         self._error: Optional[str] = None
         self._pid: Optional[int] = None
         self._pgid: Optional[int] = None
         self._thread_id: Optional[int] = None
         self._log_error = log_error
 
-    def __getstate__(self) -> dict[str, Any]:
+        self.abort_timeout = 0.5
+
+    def __getstate__(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.copy().items() if k != "_executable"}
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
+    def __setstate__(self, state: Dict[str, Any]) -> None:
         for k, v in state.items():
             setattr(self, k, v)
-        self._executable = None
     
     def start(self) -> Self:
         """Start the executable. Can only be called once per executable object. Returns self."""
@@ -233,7 +211,13 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
         self._started = True
         _EXISTING_EXECUTABLES[self.name] = self
 
-        self._executable = self._start_impl()
+        try:
+            self._executable = self._start_impl()
+        except Exception as e:
+            self._started = False
+            _EXISTING_EXECUTABLES.pop(self.name, None)
+            raise e
+        
         self._pid, self._thread_id = self._get_ids_impl()
         self._pgid = os.getpgid(self._pid)
         self._start_time = currtime()
@@ -260,13 +244,13 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
         """Get the pid of the executable."""
         if not self.is_started():
             raise RuntimeError("Executable has not been started")
-        return self._pid
+        return ensure(self._pid)
     
     def get_pgid(self) -> int:
         """Get the pgid of the executable."""
         if not self.is_started():
             raise RuntimeError("Executable has not been started")
-        return self._pgid
+        return ensure(self._pgid)
     
     def get_thread_id(self) -> Optional[int]:
         """Get the thread id of the executable."""
@@ -363,7 +347,7 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
     
     def _abort_impl(self) -> None:
         """Handle abort logic for the process."""
-        self.terminate(block=True)
+        self.terminate(block=True, timeout=self.abort_timeout)
         self.kill()
     
     def result_ready(self) -> bool:
@@ -382,13 +366,13 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
             self.reraise_error()
         
         if not self.result_ready():
-            if default is not SENTINEL:
+            if not isinstance(default, SentinelType):
                 return default
             raise RuntimeError("Result is not ready")
         
-        if self._result is _NO_RESULT:
+        if isinstance(self._result, SentinelType):
             self._result = self._get_result_impl()
-            if self._result is _NO_RESULT:
+            if isinstance(self._result, SentinelType):
                 raise ValueError(f"{self.__class__.__name__}._get_result_impl() \"{self.name}\" returned _NO_RESULT")
         
         return self._result
@@ -417,15 +401,15 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
                 If you set this to True, it will not raise an error in this case.
         
         Raises:
-            RuntimeError: If no error was raised by the executable.
-            FeatherExecutableError: If an error was raised by the executable. Contains the error traceback.
+            RuntimeError: If no error was raised by the executable, or if one was. A raised executable
+                error includes its traceback.
         """
         if not self.raised_error():
             if allow_no_error:
                 return
             raise RuntimeError("No error was raised by the executable")
         self._check_remove_from_existing()
-        raise FeatherExecutableError(err_msg=self._error)
+        raise RuntimeError(f"Executable \"{self.name}\" raised an error: \n{self._error}")
     
     def wait(self, timeout: Optional[float] = None) -> Self:
         """Wait for the executable to complete. Returns Self, which you can chain get_result() to get the result.
@@ -453,10 +437,10 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
             if not self.is_alive():
                 return self
         
-        raise TimeoutError(f"Executable \"{self.name}\" timed out. {timeout=:.3f} seconds")
+        raise TimeoutError(f"Executable \"{self.name}\" timed out. timeout={timeout:.3f} seconds")
     
     @abstractmethod
-    def _wait_impl(self, timeout: float) -> None:
+    def _wait_impl(self, timeout: Optional[float]) -> None:
         """Impl to only wait the given timeout for executable to complete, and return peacefully if it doesn't complete.
            Everything else handled by `wait()`."""
         ...
@@ -511,7 +495,8 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
         global _EXECUTABLES_ABORT
         _EXECUTABLES_ABORT = True
 
-        _excs = lambda: [e for e in _EXISTING_EXECUTABLES.values() if _only_cont is None or _only_cont in e.name]
+        def _excs() -> List['_FeatherExecutable[ExecutableType, Any]']:
+            return [e for e in _EXISTING_EXECUTABLES.values() if _only_cont is None or _only_cont in e.name]
 
         for executable in _excs():
             with try_log_exc(f"Error aborting executable \"{executable.name}\""):
@@ -521,6 +506,7 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
         def _ensure_dead() -> bool:  # Returns True/False normally, None if there was an error (still falsy)
             with try_log_exc(f"Error checking if executables are alive"):
                 return all(not executable.is_alive() for executable in _excs())
+            return False
         
         with suppress(TimeoutError):
             exponential_timeout(timeout=_ABORT_ALL_TERMINATE_TIMEOUT, await_true=_ensure_dead)
@@ -539,11 +525,11 @@ class _FeatherExecutable(Abortable, Generic[TExecutable, R]):
         remaining = [executable for executable in _excs() if executable.is_alive()]
         rem_names = [executable.name for executable in remaining]
         if len(remaining) > 0:
-            err_str = []
+            err_lines = []
             for executable in remaining:
                 if executable.raised_error():
-                    err_str.append(f"{executable.name}: {executable._error}")
-            err_str = "\n\t".join(err_str)
+                    err_lines.append(f"{executable.name}: {executable._error}")
+            err_str = "\n\t".join(err_lines)
             raise RuntimeError(f"Failed aborting remaining executables, remaining: {rem_names}. \n\tErrors: {err_str}")
     
     def __str__(self) -> str:
@@ -575,32 +561,30 @@ class FeatherThread(_FeatherExecutable[threading.Thread, R], Steppable, Generic[
     name: ``Union[str, None]``
         The name of the executable. If None, a unique name will be generated. Only one exectuable can have a given name
         at a time.
-    on_abort: ``Optional[Callable[[], Any]]``
+    on_abort: ``Optional[Callable[[], None]]``
         Optional function to call in child process/thread when the executable is aborted.
     log_error: ``bool``
         Whether to log an error that was raised by the executable. By default, errors are logged.
     operating_frequency: ``float``
         The frequency at which the thread should be stepped.
     sleep_between_steps: ``Optional[bool]``
-        Whether to sleep between steps to maintain the operating frequency. If not passed, whether to sleep is 
-        determined by how fast the `operating_frequency` is (a large frequency will mean no sleep). NOTE: process is 
-        notified on termination, it will be immediately terminated, no matter the operating frequency, even if 
-        `sleep_between_steps` is True.
+        Whether to sleep between steps to maintain the operating frequency. Defaults to True. Warning: if you set this
+        to False, you may run into GIL contention issues!
     """
 
     def __init__(
         self, 
-        step_target: Callable[..., None], 
+        step_target: Callable[P, R], 
         args: Tuple[Any, ...] = (), 
         kwargs: Optional[Dict[str, Any]] = None,
         run_once: bool = False,
         daemon: bool = True,
         *,
         name: Union[str, None] = None,
-        on_abort: Optional[Callable[[], Any]] = None,
+        on_abort: Optional[Callable[[], None]] = None,
         log_error: bool = True,
         operating_frequency: float = 1000.0,
-        sleep_between_steps: Optional[bool] = None,
+        sleep_between_steps: bool = True,
     ) -> None:
 
         self._step_target = step_target
@@ -623,6 +607,10 @@ class FeatherThread(_FeatherExecutable[threading.Thread, R], Steppable, Generic[
     def _sleep(self, duration: float) -> None:
         """Overriding Steppable._sleep to use threading.Event.wait() instead of time.sleep()."""
         self._terminated.wait(timeout=duration)
+
+    def _sleep_interrupted(self) -> bool:
+        """Skip the step when termination woke the inter-step wait."""
+        return self._terminated.is_set()
     
     def _thread_target(self) -> None:
         """Target function for the thread."""
@@ -653,7 +641,7 @@ class FeatherThread(_FeatherExecutable[threading.Thread, R], Steppable, Generic[
     
     def _get_ids_impl(self) -> Tuple[int, int]:
         """Only need to return the pid/thread_id of the thread."""
-        return os.getpid(), self._executable.ident
+        return os.getpid(), ensure(self._executable.ident)
     
     def _is_alive_impl(self) -> bool:
         """Only need to check if the thread is still alive."""
@@ -669,14 +657,16 @@ class FeatherThread(_FeatherExecutable[threading.Thread, R], Steppable, Generic[
     
     def _get_result_impl(self) -> R:
         """Only need to return the result of the thread."""
-        return self._result
+        return assert_nonsentinel(self._result)
     
-    def _wait_impl(self, timeout: float) -> None:
+    def _wait_impl(self, timeout: Optional[float]) -> None:
         """Only need to join the thread."""
         self._executable.join(timeout=timeout)
     
     def is_current_thread(self) -> bool:
         """Check if the current thread is the one running within this executable."""
+        if not self._started:
+            raise RuntimeError("Thread is not started")
         return self._executable is not None and self._executable.ident is not None and \
             threading.current_thread().ident == self._executable.ident
     
@@ -685,7 +675,7 @@ class FeatherThread(_FeatherExecutable[threading.Thread, R], Steppable, Generic[
         raise NotImplementedError("Haven't implemented sending data to a python thread yet: you can do it yourself.")
 
 
-class CompletedShellProcess(PyDFrozenBaseModel):
+class CompletedShellProcess(PyDBaseModel):
     """A class to represent a completed shell process."""
     command: str
     """The command that was run."""
@@ -700,11 +690,11 @@ class CompletedShellProcess(PyDFrozenBaseModel):
         """Assert the process completed successfully (returned exit code 0). Raises ValueError if not. Returns self."""
         if self.returncode != 0:
             raise ValueError(f"Process \"{self.command}\" exited with non-zero exit code {self.returncode}. " \
-                             f"\n\tstdout: {self.stdout[:1000]}\n\tstderr: {self.stderr[:1000]}")
+                             f"\n\tstdout: {self.stdout[:1000]!r}\n\tstderr: {self.stderr[:1000]!r}")
         return self
 
 
-class FeatherShellProcess(_FeatherExecutable[subprocess.Popen, CompletedShellProcess]):
+class FeatherShellProcess(_FeatherExecutable['subprocess.Popen[bytes]', CompletedShellProcess]):
     """A class to run a shell command in a subprocess.
 
     On system abort, all existing shell processes will be terminated.
@@ -716,7 +706,7 @@ class FeatherShellProcess(_FeatherExecutable[subprocess.Popen, CompletedShellPro
     
     Parameters
     ----------
-    command: ``Union[str, list[str]]``
+    command: ``Union[str, List[str]]``
         The command to run in the subprocess. Only pass a string if you are using the shell to run the command.
     cwd: ``Optional[str]``
         The working directory to run the command in. Leave as None to use the current working directory.
@@ -737,7 +727,7 @@ class FeatherShellProcess(_FeatherExecutable[subprocess.Popen, CompletedShellPro
 
     def __init__(
         self, 
-        command: Union[str, list[str]],
+        command: Union[str, List[str]],
         cwd: Optional[str] = None,
         shell: bool = False,
         requires_sudo: bool = False,
@@ -760,28 +750,28 @@ class FeatherShellProcess(_FeatherExecutable[subprocess.Popen, CompletedShellPro
 
         _FeatherExecutable.__init__(self, name=name, writable=writable, on_abort=None)
     
-    def __getstate__(self) -> dict[str, Any]:
+    def __getstate__(self) -> Dict[str, Any]:
         """Exclude std comms"""
         state = self.__dict__.copy()
         for attr in ["_stdout", "_stderr", "_stdin"]:
             state[attr] = None
         return state
     
-    def _start_impl(self) -> subprocess.Popen:
+    def _start_impl(self) -> 'subprocess.Popen[bytes]':
         sudo_pass = None
         cmd = self._command
 
         if self._requires_sudo and os.geteuid() != 0:
             sudo_pass = getpass.getpass("Enter sudo password: ")
-            cmd = ("sudo -S" + cmd) if isinstance(cmd, str) else (["sudo", "-S"] + cmd)
+            cmd = ("sudo -S " + cmd) if isinstance(cmd, str) else (["sudo", "-S"] + cmd)
         
         # We start_new_session since we need to create a new process group that we can use to kill all processes within
-        ret = subprocess.Popen(self._command, stdout=self._stdout, stderr=self._stderr, stdin=self._stdin, 
+        ret = subprocess.Popen(cmd, stdout=self._stdout, stderr=self._stderr, stdin=self._stdin, 
                                cwd=self._cwd, shell=self._shell, text=False, start_new_session=True)
         
         if sudo_pass is not None:
-            ret.stdin.write((sudo_pass + "\n").encode("utf-8"))
-            ret.stdin.flush()
+            ensure(ret.stdin).write((sudo_pass + "\n").encode("utf-8"))
+            ensure(ret.stdin).flush()
         return ret
     
     def _get_ids_impl(self) -> Tuple[int, Optional[int]]:
@@ -807,7 +797,7 @@ class FeatherShellProcess(_FeatherExecutable[subprocess.Popen, CompletedShellPro
     
     def _abort_impl(self) -> None:
         """Call parent abort after closing the process's stdin."""
-        self._executable.stdin.close()
+        ensure(self._executable.stdin).close()
         super()._abort_impl()
     
     def _result_ready_impl(self) -> bool:
@@ -827,7 +817,7 @@ class FeatherShellProcess(_FeatherExecutable[subprocess.Popen, CompletedShellPro
             returncode=self._executable.returncode, 
             stdout=stdout, 
             stderr=stderr,
-        )
+        ).frozen_copy()
     
     def _wait_impl(self, timeout: Optional[float]) -> None:
         """Drain stdout/stderr via communicate() so the child cannot block on a full pipe while we only wait()."""
@@ -840,8 +830,8 @@ class FeatherShellProcess(_FeatherExecutable[subprocess.Popen, CompletedShellPro
     def _send_data_impl(self, data: Optional[bytes], close: bool = False) -> None:
         """Send data to the process's stdin."""
         if data is not None:
-            self._executable.stdin.write(data)
-            self._executable.stdin.flush()
+            ensure(self._executable.stdin).write(data)
+            ensure(self._executable.stdin).flush()
         if close:
             #self._executable.stdin.close()  # Not closing stdin right now since it messes up communicate()
             pass
@@ -849,17 +839,17 @@ class FeatherShellProcess(_FeatherExecutable[subprocess.Popen, CompletedShellPro
 
 class _FeatherSubProcessCommunication(Generic[R]):
     """A class to manage the queues for the feather subprocess."""
-    result: MpQueue
+    result: "MpQueue[R]"
     """The queue to send the result of the subprocess to."""
-    error: MpQueue
+    error: "MpQueue[str]"
     """The queue to send the error of the subprocess to."""
     terminate: MpEvent
     """The event to signal to the subprocess to terminate."""
     began_execution: MpEvent
     """The event to signal to the main process that the subprocess is running."""
-    tx: MpQueue
+    tx: "MpQueue[bytes]"
     """TODO: The queue to send data to the subprocess's stdin."""
-    rx: MpQueue
+    rx: "MpQueue[bytes]"
     """TODO: The queue to receive data from the subprocess's stdout."""
 
     def __init__(self, ctx: BaseContext) -> None:
@@ -871,7 +861,7 @@ class _FeatherSubProcessCommunication(Generic[R]):
         self.rx = ctx.Queue(maxsize=100)
 
 
-def _clear_queue(q: MpQueue) -> MpQueue:
+def _clear_queue(q: "MpQueue[R]") -> "MpQueue[R]":
     """Drain all pending items from a multiprocessing queue.
 
     Do not use ``Queue.empty()`` here: it is unreliable across processes and can leave a full ``maxsize=1`` queue
@@ -911,7 +901,7 @@ def _feather_subprocess_func(subprocess: 'FeatherSubProcess[R]') -> None:
                 break
 
 
-class FeatherSubProcess(_FeatherExecutable[mp.Process, R], Steppable, Generic[R]):
+class FeatherSubProcess(_FeatherExecutable[SpawnProcess, R], Steppable, Generic[R]):
     """A custom steppable multiprocessing process class.
 
     NOTE: KeyboardInterrupts are sent to child processes too. If we detect a KeyboardInterrupt, we will call the 
@@ -942,7 +932,7 @@ class FeatherSubProcess(_FeatherExecutable[mp.Process, R], Steppable, Generic[R]
     name: ``Union[str, None]``
         The name of the executable. If None, a unique name will be generated. Only one exectuable can have a given name
         at a time.
-    on_abort: ``Optional[Callable[[], Any]]``
+    on_abort: ``Optional[Callable[[], None]]``
         Optional function to call in child process/thread when the executable is aborted.
     log_error: ``bool``
         Whether to log an error that was raised by the executable. By default, errors are logged.
@@ -965,7 +955,7 @@ class FeatherSubProcess(_FeatherExecutable[mp.Process, R], Steppable, Generic[R]
         daemon: bool = True,
         *,
         name: Union[str, None] = None,
-        on_abort: Optional[Callable[[], Any]] = None,
+        on_abort: Optional[Callable[[], None]] = None,
         log_error: bool = True,
         operating_frequency: float = 1000.0,
         sleep_between_steps: Optional[bool] = None,
@@ -977,14 +967,15 @@ class FeatherSubProcess(_FeatherExecutable[mp.Process, R], Steppable, Generic[R]
         self._run_once = run_once
         self._daemon = daemon
         self._ctx = MpContext(start_method)
-        self._comm = _FeatherSubProcessCommunication(self._ctx)
+        self._comm: _FeatherSubProcessCommunication[R] = _FeatherSubProcessCommunication(self._ctx)
 
         Steppable.__init__(self, operating_frequency=operating_frequency, sleep_between_steps=sleep_between_steps)
         _FeatherExecutable.__init__(self, name=name, writable=False, on_abort=on_abort, log_error=log_error)
     
     def _step_impl(self) -> None:
         """Run the step target function and save the result. If run_once is True, raise StopIteration to exit."""
-        _clear_queue(self._comm.result).put(self._step_target(*self._args, **self._kwargs))
+        result = cast(R, self._step_target(*self._args, **self._kwargs))  # Don't want to raise anything, so just assume
+        _clear_queue(self._comm.result).put(result)
         if self._run_once:
             raise StopIteration
     
@@ -992,7 +983,7 @@ class FeatherSubProcess(_FeatherExecutable[mp.Process, R], Steppable, Generic[R]
         """Overriding Steppable._sleep to use threading.Event.wait() instead of time.sleep()."""
         self._terminated.wait(timeout=duration)
     
-    def _start_impl(self) -> mp.Process:
+    def _start_impl(self) -> SpawnProcess:
         """Only need to start the thread and return it."""
         proc = self._ctx.Process(target=_feather_subprocess_func, args=(self,), daemon=self._daemon)
         proc.start()
@@ -1000,10 +991,10 @@ class FeatherSubProcess(_FeatherExecutable[mp.Process, R], Steppable, Generic[R]
     
     def _get_ids_impl(self) -> Tuple[int, Optional[int]]:
         """Only need to return the pid/thread_id of the process."""
-        return self._executable.pid, None
+        return ensure(self._executable.pid), None
     
     def _is_alive_impl(self) -> bool:
-        """Check if the process is still alive. Also drain any results/errors (avoid ``Queue.empty()``; it is unreliable)."""
+        """Check if the process is still alive. Drain any results/errors (avoid ``Queue.empty()``; it is unreliable)."""
         with suppress(MpQueueEmptyError):
             while True:
                 self._result = self._comm.result.get_nowait()
@@ -1027,9 +1018,9 @@ class FeatherSubProcess(_FeatherExecutable[mp.Process, R], Steppable, Generic[R]
     def _get_result_impl(self) -> R:
         """Only need to return the result of the thread."""
         self._is_alive_impl()  # Get the result as needed
-        return self._result
+        return assert_nonsentinel(self._result)
     
-    def _wait_impl(self, timeout: float) -> None:
+    def _wait_impl(self, timeout: Optional[float]) -> None:
         """Only need to join the thread."""
         self._executable.join(timeout=timeout)
     

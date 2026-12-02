@@ -1,6 +1,0 @@
-float64 height_mm
-# Use NaN for velocity to use the system default
-float64 velocity_mm_per_s
----
-bool success
-string message

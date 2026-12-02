@@ -1,7 +1,0 @@
-# angle: wheel pointing direction in radians (-pi to pi)
-# motor_velocity: drive motor velocity in rad/s (positive = forward at given angle)
-float64 angle
-float64 motor_velocity
----
-bool success
-string message

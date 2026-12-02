@@ -12,7 +12,7 @@ class AbortedError(Exception):
 
 
 class Abortable(ABC):
-    """A system that can be aborted.
+    """A system that can be aborted thread-safely.
 
     Make sure to call `super().__init__` and/or `Abortable.__init__` in your subclass to initialize.
     
@@ -23,6 +23,9 @@ class Abortable(ABC):
     def __init__(self) -> None:
         self.__aborted = False
         self.__abort_completed = False
+
+        from feathersdk.utils import FeatherThreadLock
+        self.__abort_lock = FeatherThreadLock(f"Abortable-{self.__class__.__name__}")
 
     def is_aborted(self) -> bool:
         """Whether the system has been aborted."""
@@ -45,9 +48,11 @@ class Abortable(ABC):
     @final
     def abort(self) -> None:
         """Abort the system."""
-        if self.__aborted:
-            return
-        self.__aborted = True
+        with self.__abort_lock:
+            if self.__aborted:
+                return
+            self.__aborted = True
+        
         self._abort_impl()
         self.__abort_completed = True
 
@@ -93,95 +98,42 @@ class Steppable(ABC):
     
     @final
     def step(self) -> None:
-        """Step the system. 
-        
-        If `sleep_between_steps` is True, wait until it is time to step then step the system.
-        Otherwise if the system has not reached the operating frequency, do nothing.
+        """Step the system.
+
+        The period is measured from the start of the previous step. A step that takes part of the period sleeps
+        for the rest of it, so a 5 ms step on a 20 ms period sleeps 15 ms. A step that runs longer than the period
+        is followed immediately by the next one.
+
+        If `sleep_between_steps` is False, a call that arrives before the period has elapsed does nothing.
         """
-        if timediff(self.last_step_time) < 1.0 / self.operating_frequency:
-            if self.sleep_between_steps:
-                self._sleep((1.0 / self.operating_frequency) - timediff(self.last_step_time))
-            else:
-                return
-        self._step_impl()
+        if self.last_step_time != 0:
+            remaining = (1.0 / self.operating_frequency) - timediff(self.last_step_time)
+            if remaining > 0:
+                if not self.sleep_between_steps:
+                    return
+                self._sleep(remaining)
+                if self._sleep_interrupted():
+                    return
+
         self.last_step_time = currtime()
+        self._step_impl()
     
     def _sleep(self, duration: float) -> None:
         """Sleep for the given duration. Can be overridden to use a different sleep/wait mechanism."""
         time.sleep(duration)
 
+    def _sleep_interrupted(self) -> bool:
+        """Return True if `_sleep` woke early and this step should be skipped.
+
+        Used when a wait between steps is interrupted (for example, thread termination) so the step target does not
+        run once more before the caller observes the interrupt.
+        """
+        return False
+
     @abstractmethod
     def _step_impl(self) -> None:
         """Abstract method to implement the step logic for the system."""
         ...
-
-
-class EnumKeyedDict(Generic[TEnum, U], dict[TEnum, U]):
-    """A dictionary keyed by an enum. Ensures all enum values are present as keys, and all keys are enum values."""
-    _frozen: bool = False
-    """Whether the dictionary is frozen."""
-    _hash_val: int = 0
-    """The hash value of the dictionary. Only valid if the dictionary is frozen."""
-
-    def __init__(self, enum_class: UniqueEnumMeta, keyed_dict: dict[TEnum, U]) -> None:
-        self._check_enum_keyed_dict(enum_class, keyed_dict)
-        super().__init__(keyed_dict)
-
-    def update_inplace(self, keyed_dict: dict[TEnum, U]) -> Self:
-        """Update the dictionary in place."""
-        for key, value in keyed_dict.items():
-            self[key] = value
-        return self
-    
-    @staticmethod
-    def _check_enum_keyed_dict(enum_class: UniqueEnumMeta, keyed_dict: dict[TEnum, U]) -> None:
-        for enum_value in enum_class:
-            if enum_value not in keyed_dict:
-                raise ValueError(f"Enum value `{enum_value}` not found in dict")
-        for key in keyed_dict:
-            if not isinstance(key, enum_class) or key not in enum_class:
-                raise ValueError(f"Key `{key}` not found in enum class `{enum_class.__name__}`")
-        return True
-
-    # Setters for the FrozenEnumKeyedDict
-    def __setattr__(self, name: str, value: Any) -> None:
-        if self._frozen:
-            raise TypeError(f"FrozenEnumKeyedDict is frozen, cannot set attribute `{name}`")
-        super().__setattr__(name, value)
-    
-    def __setitem__(self, key: TEnum, value: U) -> None:
-        if self._frozen:
-            raise TypeError(f"FrozenEnumKeyedDict is frozen, cannot set item `{key}`")
-        super().__setitem__(key, value)
-    
-    def __hash__(self) -> int:
-        if not self._frozen:
-            raise TypeError(f"EnumKeyedDict is not frozen, cannot hash")
-        return self._hash_val
-
-
-class FrozenEnumKeyedDict(Generic[TEnum, U], EnumKeyedDict[TEnum, U]):
-    """A frozen EnumKeyedDict. Cannot be modified after initialization."""
-    def __init__(self, enum_class: UniqueEnumMeta, keyed_dict: dict[TEnum, U]) -> None:
-        super().__init__(enum_class, keyed_dict)
-        self._frozen = True
-
-
-def super_new(base: type, cls: Type[T], *args: Any, **kwargs: Any) -> T:
-    """Call super().__new__, either with args if it's not object.__new__, or with no args if it is.
-    
-    Args:
-        base: The current place in the MRO that we are.
-        cls: The class to create a new instance of.
-        args: The arguments to pass to the __new__ method.
-        kwargs: The keyword arguments to pass to the __new__ method.
-    """
-    if not isinstance(base, type) or not isinstance(cls, type):
-        raise TypeError(f"`base` and `cls` must be types, got `{type(base)}` and `{type(cls)}`")
-    next_in_mro = cls.__mro__[cls.__mro__.index(base) + 1]
-    
-    # NOTE: must check __new__ instead of types because Generic.__new__ is object.__new__, but Generic is not object.
-    return object.__new__(cls) if next_in_mro.__new__ is object.__new__ else next_in_mro.__new__(cls, *args, **kwargs)
 
 
 def no_dupe_dict(pairs: Iterable[Tuple[T, U]]) -> Dict[T, U]:

@@ -1,5 +1,6 @@
 import tempfile
-from .feathertypes import *
+from .feathertypes import PathLike, Literal, Optional, Path, Union, Iterable, Self, ExceptionTypeHint, TracebackType
+
 
 
 class _ThreadSafeFileWriter:
@@ -40,8 +41,11 @@ class _ThreadSafeFileWriter:
     def __enter__(self) -> Self:
         return self
     
-    def __exit__(self, *args: Any, **kwargs: Any) -> None:
+    def __exit__(
+        self, exc_type: Optional[ExceptionTypeHint], exc: Optional[BaseException], tb: Optional[TracebackType]
+    ) -> Literal[False]:
         self.close()
+        return False
 
 
 thread_safe_file_writer = _ThreadSafeFileWriter

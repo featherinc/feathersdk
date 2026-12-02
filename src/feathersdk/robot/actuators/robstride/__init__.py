@@ -1,4 +1,16 @@
-from .message_handler import handle_robstride_motor_message
-from .robstride_motor import RobstrideMotorConfig, RobstrideMotor
-from .params import *
-from .calibrate import RobstrideCalibrationConfig, RobstrideCalibrationState
+from .robstride_motor import (
+    RobstrideMotorConfig as RobstrideMotorConfig, 
+    RobstrideMotor as RobstrideMotor,
+)
+from .calibrate import (
+    RobstrideCalibrationConfig as RobstrideCalibrationConfig,
+    RobstrideCalibrationState as RobstrideCalibrationState,
+)
+from feathersdk.quill_defs.python_qdefs.robstride_qdef import (
+    RobParam as RobParam,
+    ROB_PARAMS as ROB_PARAMS,
+    RobRunMode as RobRunMode,
+    RobVersion as RobVersion,
+    RobMotorMode as RobMotorMode,
+    RobMotorError as RobMotorError,
+)

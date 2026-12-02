@@ -1,30 +1,36 @@
 [build-system]
-requires = ["setuptools>=64.0.0", "wheel"]
+requires = [
+  "setuptools>=64.0.0,<68; python_version < '3.9'",
+  "setuptools>=64.0.0; python_version >= '3.9'",
+  "wheel<0.42; python_version < '3.8'",
+  "wheel; python_version >= '3.8'",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "feathersdk"
-version = "0.1.7"
+version = "0.2.3"
 description = "Feather Robotics Python SDK Library"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.7"
 license = { file = "LICENSE" }
 authors = [{ name = "Feather Robotics Inc." }]
 dependencies = [
-  "canopen",
-  "pyserial",
   "typing_extensions",
+  "importlib_metadata; python_version < '3.8'",
   "filelock",
   "numpy>=1.10",
   "psutil",
-  "smbus2",
-  "scipy",
-  "pyarrow",
-  "pin",
+  "numba",
   "pydantic>=2",
+  "pin==2.6.18; python_version < '3.9'",
+  "pin==3.3.1; python_version == '3.9'",
+  "pin; python_version >= '3.10'",
 ]
 classifiers = [
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.7",
+  "Programming Language :: Python :: 3.8",
   "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
@@ -34,6 +40,23 @@ classifiers = [
   "Programming Language :: Python :: 3 :: Only",
   "License :: OSI Approved :: Apache Software License",
 ]
+
+[project.optional-dependencies]
+# ROS 2 deps (rclpy, feather_msgs, sensor_msgs, ...) come from the ROS distro /
+# colcon workspace, not from pip. The extra is a marker for tooling/docs.
+ros = []
+all = [
+  "ruckig==0.12.2; python_version < '3.9'",
+  "ruckig; python_version >= '3.9'",
+  # No cp314 wheels yet; pip would build from source and fail.
+  "opencv-python; python_version < '3.14'",
+  "requests",
+]
+
+[project.scripts]
+feathercli = "feathersdk.cli.cli:main"
+feather-ros2-driver = "feathersdk.ros2.driver_node:main"
+feather-ros2-keyboard = "feathersdk.ros2.ros_keyboard_control:main"
 
 [tool.setuptools]
 zip-safe = false
@@ -47,7 +70,20 @@ where = ["src"]
 include = ["feathersdk*"]
 
 [tool.setuptools.package-data]
-feathersdk = ["**/*.c", "**/*.cpp", "**/*.h", "**/*.eds", "installation/user_configs/**"]
+feathersdk = [
+  "**/Makefile",
+  "**/*.c",
+  "**/*.cpp",
+  "**/*.h",
+  "**/*.ino",
+  "**/*.eds",
+  "configs/user_configs/**",
+  "cli/example/*.ipynb",
+  "ros2/launch/**",
+  "ros2/README.md",
+  "feather_msgs/*",
+  "feather_msgs/**/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -61,6 +97,10 @@ filterwarnings = [
 [tool.mypy]
 python_version = "3.11"
 files = ["src", "tests"]
+# Versioned install configs intentionally reuse the same module basenames
+# (e.g. comms_manager_conf.py) under dirs that are not importable packages
+# (no __init__.py; names like v0.4.0_o-shaft). Exclude so mypy can check the SDK.
+exclude = ["configs/user_configs/", "ros2/"]
 ignore_missing_imports = true  # Ignore untyped 3rd-party packages
 strict = true                  # Enable all strict type checks
 show_error_codes = true

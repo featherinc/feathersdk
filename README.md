@@ -11,3 +11,7 @@ You can install with:
 ```bash
 pip install feathersdk
 ```
+
+## Documentation
+
+See our [documentation](https://docs.feather.dev/)

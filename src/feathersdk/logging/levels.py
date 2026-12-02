@@ -1,4 +1,5 @@
-from feathersdk.utils.feathertypes import *
+from feathersdk.utils.feathertypes import UniqueIntEnum, Final, TypeAlias, Literal, Union
+
 
 class LoggingLevel(UniqueIntEnum):
     """A level for logging messages. Higher levels are more important."""
@@ -44,7 +45,3 @@ def get_logging_level(level: Union[LoggingLevelString, LoggingLevel]) -> Logging
         return level
     else:
         raise ValueError(f"Invalid logging level: {level}")
-
-
-# Check both the logging level objects, and their global variables in this module
-__checksum__ = [LoggingLevel] + [globals()[val.name] for val in LoggingLevel]
